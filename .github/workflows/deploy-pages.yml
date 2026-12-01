@@ -40,3 +40,30 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Smoke test deployed site
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -sS -o /tmp/site.html -w '%{http_code}' "https://amos992005.github.io/shiur-tracker/")
+            echo "site attempt $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 10
+          done
+          grep -q "מעקב נוכחות" /tmp/site.html && echo "SITE OK: title found"
+
+  api-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Supabase REST smoke test with anon key
+        env:
+          SUPA_URL: https://rkazsjjlhfshltfvywyz.supabase.co
+          ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJrYXpzampsaGZzaGx0ZnZ5d3l6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUzNjI0MzcsImV4cCI6MjExMDkzODQzN30.lfr_xxfv3FO81_cnest9tVUEB9k37oE1445moMgOuwE
+        run: |
+          code=$(curl -sS -o /tmp/students.json -w '%{http_code}' \
+            "$SUPA_URL/rest/v1/shiur_students?select=name&order=name&limit=5&apikey=$ANON_KEY")
+          echo "students HTTP $code"
+          head -c 500 /tmp/students.json; echo
+          test "$code" = "200"
+          grep -q '"name"' /tmp/students.json
+          echo "ANON SELECT OK"
+
