@@ -51,6 +51,20 @@ jobs:
           done
           grep -q "מעקב נוכחות" /tmp/site.html && echo "SITE OK: title found"
 
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run unit + DOM simulation tests
+        run: |
+          npm ci
+          npm test
+
   api-smoke:
     runs-on: ubuntu-latest
     steps:

@@ -48,7 +48,7 @@
       .card { @apply bg-white rounded-2xl border border-slate-200 shadow-sm; }
     }
   </style>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=20261201" />
 
   <!-- Hebrew font -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -95,8 +95,10 @@
 
   <main class="max-w-6xl mx-auto px-4 py-5">
 
-    <!-- ===== מסך התחברות / זיהוי ===== -->
-    <section id="screen-login" class="hidden">
+    <!-- ===== מסך התחברות / זיהוי =====
+         גלוי כברירת מחדל ב-HTML — לעולם לא ייתכן מסך לבן ריק,
+         גם אם משהו ב-JS נכשל. ה-JS מעביר למסך תלמיד/מנהל רק עם סשן פעיל. -->
+    <section id="screen-login">
       <div class="min-h-[70vh] flex items-center justify-center py-8">
         <div class="card p-6 w-full max-w-md">
           <div class="text-center">
@@ -336,7 +338,7 @@
   <!-- התראות צפות -->
   <div id="toasts" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] space-y-2 w-[min(92vw,420px)]"></div>
 
-  <script src="config.js"></script>
-  <script src="app.js"></script>
+  <script src="config.js?v=20261201"></script>
+  <script src="app.js?v=20261201"></script>
 </body>
 </html>

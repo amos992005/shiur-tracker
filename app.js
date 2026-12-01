@@ -357,6 +357,8 @@ function onAdminLoginCancel() {
 }
 
 function restoreSession() {
+  // תמיד מבטיח לפחות מסך גלוי אחד — לעולם לא מסך לבן
+  applySession();
   const s = loadSession();
   if (!s) return;
   if (s.isAdmin) {
@@ -365,12 +367,19 @@ function restoreSession() {
     refreshData();
     return;
   }
-  if (s.studentId && state.students.some((x) => x.id === s.studentId)) {
+  const studentsLoaded = !state.loadError || state.students.length > 0;
+  if (s.studentId && studentsLoaded && state.students.some((x) => x.id === s.studentId)) {
     state.session = s;
     applySession();
     refreshData();
+  } else if (s.studentId && !studentsLoaded) {
+    // כשל רשת זמני בטעינת התלמידים — שומרים על הסשן ולא מתנתקים בטעות
+    state.session = s;
+    applySession();
   } else {
     clearSession(); // התלמיד נמחק מהרשימה — מתנתקים
+    state.session = null;
+    applySession();
   }
 }
 
@@ -1575,6 +1584,8 @@ function bindEvents() {
    אתחול
    ============================================================ */
 async function init() {
+  // ראשית מכול: להבטיח מסך גלוי (מסך הזיהוי) — גם אם כל דבר אחר נכשל
+  applySession();
   buildTimeOptions();
   resetForm();
   resetStudentForm();
@@ -1583,7 +1594,7 @@ async function init() {
   renderClock();
   setInterval(renderClock, 1000);
   await refreshData();     // טעינת רשימת התלמידים למסך הזיהוי
-  restoreSession();        // סשן שמור? ממשיכים ישירות
+  restoreSession();        // סשן שמור? מעבר למסך המתאים (אחרת — הזיהוי נשאר גלוי)
   initRealtime();
 }
 
