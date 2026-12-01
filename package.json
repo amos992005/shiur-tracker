@@ -1,0 +1,22 @@
+{
+  "name": "shiur-tracker",
+  "version": "1.0.0",
+  "description": "Shiur Tracker — Hebrew RTL yeshiva attendance tracker",
+  "scripts": {
+    "test": "node scripts/test-quota.js && node scripts/test-dom.js",
+    "test:quota": "node scripts/test-quota.js",
+    "test:dom": "node scripts/test-dom.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/amos992005/shiur-tracker.git"
+  },
+  "bugs": {
+    "url": "https://github.com/amos992005/shiur-tracker/issues"
+  },
+  "homepage": "https://github.com/amos992005/shiur-tracker#readme",
+  "devDependencies": {
+    "jsdom": "^31.0.1"
+  },
+  "private": true
+}
