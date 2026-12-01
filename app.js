@@ -1,8 +1,8 @@
 /* ============================================================
-   Shiur Tracker — מעקב נוכחות שיעור הישיבה
-   Frontend logic: Supabase sync (realtime + polling), dashboard,
-   add/edit/delete absences with smart quota validation (max 5),
-   daily timeline (08:30–18:00, 30-min slots), students management.
+   Shiur Tracker v2 — מעקב נוכחות שיעור הישיבה
+   הפרדת הרשאות: ממשק תלמיד (פרטיות מלאה, ללא שמות אחרים)
+   וממשק מנהל (מערכת מלאה + מוקד חריגות).
+   סנכרון Supabase realtime + polling; ווטסאפ למנהל בעת חריגה.
    ============================================================ */
 'use strict';
 
@@ -13,17 +13,28 @@ const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const MAX_MISSING = 5;                 // חוק ברזל: עד 5 חסרים בכל רגע
 const DAY_START_MIN = 8 * 60 + 30;     // 08:30
 const DAY_END_MIN = 18 * 60;           // 18:00
-const SLOT_MIN = 30;                   // משבצת חצי שעה
+const SLOT_MIN = 30;                   // משבצת חצי שעה (ציר זמן)
 const TRACKING_DAYS = [0, 1, 2, 3, 4]; // ראשון–חמישי (getDay)
+
+const ADMIN_NAME = 'עמוס עובדיה';
+const ADMIN_WHATSAPP_NUMBER = '972502102284';
+/* סיסמת המנהל אינה שמורה בקוד בפליינטקסט — נבדקת מול SHA-256 של מלח+סיסמה */
+const ADMIN_PW_SALT = 'shiur-tracker::admin::v1::';
+const ADMIN_PW_HASH = '03c521fecfd0e12336d259cd49e6f9fb97f0df406ecbb6930c96e95995214ae4';
+const SESSION_KEY = 'shiur_session_v1';
 
 /* ---------- מצב אפליקציה ---------- */
 const state = {
   students: [],
   studentById: new Map(),
   selectedDate: todayStr(),
-  dayAbsences: new Map(),   // dateStr -> absence[]
+  dayAbsences: new Map(),     // dateStr -> absence[] (מנהל)
+  futureAbsences: [],         // מהיום והלאה (מוקד חריגות למנהל)
+  myAbsences: [],             // ההיעדרויות שלי (תלמיד)
+  intervalCache: new Map(),   // dateStr -> intervals[] (תלמיד, ללא שמות)
   editingId: null,
   selectedStudentId: null,
+  session: null,              // {studentId, name, isAdmin}
   realtimeOn: false,
   loadError: false,
 };
@@ -70,6 +81,13 @@ function fmtHeDate(dateStr, opts) {
     weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
   }).format(strToDate(dateStr));
 }
+function dateLabel(dateStr) {
+  const t = todayStr();
+  if (dateStr === t) return 'היום';
+  if (dateStr === addDaysStr(t, 1)) return 'מחר';
+  if (dateStr === addDaysStr(t, -1)) return 'אתמול';
+  return '';
+}
 
 /* סטטוס לפי מספר חסרים: ירוק 0–4, כתום 5, אדום 6+ */
 function countStatus(n) {
@@ -87,9 +105,7 @@ const STATUS_SLOT = {
   full: 'border-amber-300 bg-amber-50/70',
   over: 'border-rose-300 bg-rose-50/70',
 };
-const STATUS_BADGE = {
-  ok: 'bg-emerald-500', full: 'bg-amber-500', over: 'bg-rose-500',
-};
+const STATUS_BADGE = { ok: 'bg-emerald-500', full: 'bg-amber-500', over: 'bg-rose-500' };
 const STATUS_CHIP = {
   ok: 'bg-emerald-100 border-emerald-300 text-emerald-700',
   full: 'bg-amber-100 border-amber-300 text-amber-700',
@@ -103,6 +119,259 @@ function nameOf(absence) {
 function sortHe(arr, key) {
   return arr.slice().sort((a, b) =>
     String(a[key] ?? '').localeCompare(String(b[key] ?? ''), 'he'));
+}
+
+/* ---------- קריפטוגרפיה (אימות מנהל) ---------- */
+async function sha256Hex(s) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/* ---------- ווטסאפ ---------- */
+function waLink(text) {
+  return `https://wa.me/${ADMIN_WHATSAPP_NUMBER}?text=${encodeURIComponent(text)}`;
+}
+function buildWhatsAppText({ name, dateStr, startMin, endMin, reason, maxCount, ranges }) {
+  const dateTxt = fmtHeDate(dateStr);
+  const rangesTxt = ranges.map((r) => `${minToHHMM(r.from)}–${minToHHMM(r.to)}`).join(', ');
+  return `היי עמוס, כאן ${name}. רשמתי היעדרות בתאריך ${dateTxt} בין השעות ${minToHHMM(startMin)}–${minToHHMM(endMin)} (סיבה: ${reason || 'לא צוינה'}). שים לב שנוצרה חריגה במכסה (${maxCount}/${MAX_MISSING}) בשעות: ${rangesTxt}.`;
+}
+
+/* ============================================================
+   לוגיקה טהורה: היטל חריגות
+   ============================================================ */
+/**
+ * היטל מדויק של טווח שעות: מספר האנשים הייחודיים (כולל התלמיד הנבחר)
+ * בכל נקודת זמן + פרקי החריגה (>5) עם הרשימה של מי שרשום בהם.
+ */
+function projectRange({ studentId, startMin, endMin, existing, excludeId }) {
+  const dayAbs = existing.filter((a) => a.id !== excludeId);
+  const points = new Set([startMin, endMin]);
+  for (const a of dayAbs) {
+    const s = Math.max(startMin, toMin(a.start_time));
+    const e = Math.min(endMin, toMin(a.end_time));
+    if (s < e) { points.add(s); points.add(e); }
+  }
+  const pts = [...points].sort((x, y) => x - y);
+  let maxTotal = 0;
+  const violations = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const overlapping = dayAbs.filter(
+      (x) => toMin(x.start_time) < b && toMin(x.end_time) > a
+    );
+    const ids = new Set(overlapping.map((x) => x.student_id));
+    ids.add(studentId);
+    maxTotal = Math.max(maxTotal, ids.size);
+    if (ids.size > MAX_MISSING) {
+      const others = overlapping.filter((x) => x.student_id !== studentId);
+      const last = violations[violations.length - 1];
+      if (last && last.to === a) {
+        last.to = b;
+        last.maxCount = Math.max(last.maxCount, ids.size);
+        for (const o of others) {
+          if (!last.others.some((v) => v.id === o.id)) last.others.push(o);
+        }
+      } else {
+        violations.push({ from: a, to: b, maxCount: ids.size, others });
+      }
+    }
+  }
+  for (const v of violations) {
+    v.others.sort((x, y) => nameOf(x).localeCompare(nameOf(y), 'he'));
+  }
+  return { maxTotal, violations };
+}
+
+function computeQuotaIssues({ studentId, startMin, endMin, existing, excludeId }) {
+  const dayAbs = existing.filter((a) => a.id !== excludeId);
+  const sameStudent = dayAbs.filter(
+    (a) => a.student_id === studentId &&
+      toMin(a.start_time) < endMin && toMin(a.end_time) > startMin
+  );
+  const { maxTotal, violations } = projectRange({ studentId, startMin, endMin, existing, excludeId });
+  return { violations, sameStudent, maxTotal };
+}
+
+/**
+ * סריקת יום שלם (מנהל): כל פרקי הזמן שבהם יש מעל 5 חסרים ייחודיים,
+ * כולל רשימת החברים בכל חריגה.
+ */
+function scanDayViolations(dayAbs) {
+  const points = new Set();
+  for (const a of dayAbs) {
+    points.add(toMin(a.start_time));
+    points.add(toMin(a.end_time));
+  }
+  const pts = [...points].sort((x, y) => x - y);
+  const out = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const overlapping = dayAbs.filter(
+      (x) => toMin(x.start_time) < b && toMin(x.end_time) > a
+    );
+    const ids = new Set(overlapping.map((x) => x.student_id));
+    if (ids.size > MAX_MISSING) {
+      const last = out[out.length - 1];
+      if (last && last.to === a) {
+        last.to = b;
+        last.maxCount = Math.max(last.maxCount, ids.size);
+        for (const o of overlapping) {
+          if (!last.members.some((m) => m.id === o.id)) last.members.push(o);
+        }
+      } else {
+        out.push({ from: a, to: b, maxCount: ids.size, members: [...overlapping] });
+      }
+    }
+  }
+  for (const v of out) {
+    v.members.sort((x, y) => nameOf(x).localeCompare(nameOf(y), 'he'));
+  }
+  return out;
+}
+
+/**
+ * תלמיד: היטל חריגות מתוך מרווחי ה-RPC (ללא שמות).
+ * intervals: [{iv_start, iv_end, others}] — others לא כולל את התלמיד.
+ * total = others + 1 (כולל התלמיד לאחר השמירה).
+ */
+function studentViolationsFromIntervals(intervals, startMin, endMin) {
+  const segs = intervals
+    .map((iv) => ({ from: toMin(iv.iv_start), to: toMin(iv.iv_end), others: Number(iv.others) || 0 }))
+    .filter((iv) => iv.to > startMin && iv.from < endMin)
+    .map((iv) => ({ from: Math.max(iv.from, startMin), to: Math.min(iv.to, endMin), total: iv.others + 1 }))
+    .sort((a, b) => a.from - b.from);
+  const out = [];
+  for (const s of segs) {
+    if (s.total <= MAX_MISSING) continue;
+    const last = out[out.length - 1];
+    if (last && last.to === s.from) {
+      last.to = s.to;
+      last.max = Math.max(last.max, s.total);
+    } else {
+      out.push({ from: s.from, to: s.to, max: s.total });
+    }
+  }
+  return out;
+}
+
+/* ============================================================
+   זהות וסשן
+   ============================================================ */
+function saveSession() { localStorage.setItem(SESSION_KEY, JSON.stringify(state.session)); }
+function loadSession() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SESSION_KEY));
+    if (s && typeof s === 'object' && 'isAdmin' in s && 'name' in s) return s;
+  } catch (_) { /* ignore */ }
+  return null;
+}
+function clearSession() { localStorage.removeItem(SESSION_KEY); }
+
+function setSession(s) {
+  state.session = s;
+  saveSession();
+  applySession();
+  refreshData();
+}
+
+function logout() {
+  state.session = null;
+  state.editingId = null;
+  state.myAbsences = [];
+  state.futureAbsences = [];
+  state.intervalCache.clear();
+  clearSession();
+  applySession();
+  refreshData();
+}
+
+function applySession() {
+  const s = state.session;
+  $('#screen-login').classList.toggle('hidden', !!s);
+  $('#screen-student').classList.toggle('hidden', !(s && !s.isAdmin));
+  $('#screen-admin').classList.toggle('hidden', !(s && s.isAdmin));
+  $('#btn-manage').classList.toggle('hidden', !(s && s.isAdmin));
+  $('#btn-logout').classList.toggle('hidden', !s);
+  $('#user-chip').classList.toggle('hidden', !s);
+  if (s) {
+    $('#user-chip-name').textContent = s.name;
+    $('#user-chip-role').textContent = s.isAdmin ? 'מנהל' : 'תלמיד';
+  }
+  if (s && !s.isAdmin) {
+    $('#student-greet-name').textContent = s.name;
+    resetStudentForm();
+  }
+}
+
+/* מסך התחברות */
+function renderLoginList() {
+  const listEl = $('#login-list');
+  if (!listEl) return;
+  if (state.loadError && state.students.length === 0) {
+    $('#login-count').textContent = '';
+    listEl.innerHTML = `<div class="px-3.5 py-4 text-sm text-rose-600 font-bold">⚠️ שגיאת חיבור — מנסה שוב אוטומטית…</div>`;
+    return;
+  }
+  const q = $('#login-search').value.trim();
+  const matches = state.students.filter((s) => !q || s.name.includes(q));
+  $('#login-count').textContent = `${state.students.length} תלמידים ברשימה`;
+  listEl.innerHTML = matches.map((s) => `
+    <button type="button" class="login-option w-full text-right px-3.5 py-2.5 text-sm font-semibold hover:bg-indigo-50 transition"
+      data-id="${s.id}" data-name="${esc(s.name)}">${esc(s.name)}</button>`).join('')
+    || `<div class="px-3.5 py-3 text-sm text-slate-400">לא נמצאו תלמידים${q ? ` ל"${esc(q)}"` : ''}</div>`;
+}
+
+function onLoginPick(name, id) {
+  if (name === ADMIN_NAME) {
+    $('#login-pick-panel').classList.add('hidden');
+    $('#admin-login-panel').classList.remove('hidden');
+    const input = $('#admin-password-input');
+    input.value = '';
+    $('#admin-login-error').classList.add('hidden');
+    input.focus();
+  } else {
+    setSession({ studentId: id, name, isAdmin: false });
+  }
+}
+
+async function onAdminLoginSubmit(e) {
+  e.preventDefault();
+  const pw = $('#admin-password-input').value;
+  const h = await sha256Hex(ADMIN_PW_SALT + pw);
+  if (h === ADMIN_PW_HASH) {
+    const amos = state.students.find((s) => s.name === ADMIN_NAME);
+    setSession({ studentId: amos ? amos.id : null, name: ADMIN_NAME, isAdmin: true });
+  } else {
+    $('#admin-login-error').classList.remove('hidden');
+    const panel = $('#admin-login-panel').querySelector('.rounded-xl');
+    panel.classList.remove('animate-shake');
+    void panel.offsetWidth; // restart animation
+    panel.classList.add('animate-shake');
+  }
+}
+
+function onAdminLoginCancel() {
+  $('#admin-login-panel').classList.add('hidden');
+  $('#login-pick-panel').classList.remove('hidden');
+}
+
+function restoreSession() {
+  const s = loadSession();
+  if (!s) return;
+  if (s.isAdmin) {
+    state.session = s;
+    applySession();
+    refreshData();
+    return;
+  }
+  if (s.studentId && state.students.some((x) => x.id === s.studentId)) {
+    state.session = s;
+    applySession();
+    refreshData();
+  } else {
+    clearSession(); // התלמיד נמחק מהרשימה — מתנתקים
+  }
 }
 
 /* ============================================================
@@ -123,18 +392,61 @@ async function fetchAbsences(dateStr) {
   return data || [];
 }
 
+async function fetchFutureAbsences() {
+  const { data, error } = await db.from('shiur_absences')
+    .select('*').gte('absence_date', todayStr())
+    .order('absence_date').order('start_time');
+  if (error) throw error;
+  state.futureAbsences = data || [];
+}
+
+async function fetchMyAbsences() {
+  const { data, error } = await db.from('shiur_absences')
+    .select('*').eq('student_id', state.session.studentId)
+    .order('absence_date').order('start_time');
+  if (error) throw error;
+  state.myAbsences = data || [];
+}
+
+/* RPC: מרווחי מכסה ללא שמות (פרטיות תלמידים) */
+async function getIntervals(dateStr) {
+  if (!state.session || state.session.isAdmin) return [];
+  if (state.intervalCache.has(dateStr)) return state.intervalCache.get(dateStr);
+  const { data, error } = await db.rpc('shiur_quota_intervals', {
+    p_date: dateStr,
+    p_start: '08:30:00',
+    p_end: '18:00:00',
+    p_student: state.session.studentId,
+  });
+  if (error) throw error;
+  const rows = data || [];
+  state.intervalCache.set(dateStr, rows);
+  return rows;
+}
+
 async function refreshData() {
   try {
-    await fetchStudents();
-    const today = todayStr();
-    const dates = new Set([today, state.selectedDate]);
-    await Promise.all([...dates].map(fetchAbsences));
-    state.loadError = false;
+    if (!state.session) {
+      await fetchStudents();
+      state.loadError = false;
+    } else if (state.session.isAdmin) {
+      await fetchStudents();
+      const dates = new Set([todayStr(), state.selectedDate, $('#absence-date').value].filter(Boolean));
+      await Promise.all([...dates].map(fetchAbsences));
+      await fetchFutureAbsences();
+      state.loadError = false;
+    } else {
+      await fetchMyAbsences();
+      state.intervalCache.clear();
+      const dates = new Set([$('#s-date').value, ...state.myAbsences.map((a) => a.absence_date)].filter(Boolean));
+      await Promise.all([...dates].map(getIntervals));
+      state.loadError = false;
+    }
   } catch (e) {
     console.error(e);
     state.loadError = true;
   }
-  renderAll();
+  renderByRole();
 }
 
 let refreshTimer = null;
@@ -164,71 +476,34 @@ function initRealtime() {
 }
 
 /* ============================================================
-   עיבוד לוגיקה טהורה: בדיקת חריגות מכסה
+   רינדור לפי תפקיד
    ============================================================ */
-/**
- * בודק האם הוספת/עריכת היעדרות תיצור חריגה (מעל 5 חסרים ברגע כלשהו).
- * מחזיר פירוט מדויק של הפרקי זמן הבעייתיים ומי כבר רשום בהם.
- */
-function computeQuotaIssues({ studentId, startMin, endMin, existing, excludeId }) {
-  const dayAbs = existing.filter((a) => a.id !== excludeId);
-
-  // חפיפות של אותו תלמיד (רשומה כפולה)
-  const sameStudent = dayAbs.filter(
-    (a) => a.student_id === studentId &&
-      toMin(a.start_time) < endMin && toMin(a.end_time) > startMin
-  );
-
-  // סריקה לפי נקודות גבול
-  const points = new Set([startMin, endMin]);
-  for (const a of dayAbs) {
-    const s = Math.max(startMin, toMin(a.start_time));
-    const e = Math.min(endMin, toMin(a.end_time));
-    if (s < e) { points.add(s); points.add(e); }
-  }
-  const pts = [...points].sort((x, y) => x - y);
-  const violations = [];
-  for (let i = 0; i < pts.length - 1; i++) {
-    const a = pts[i], b = pts[i + 1];
-    const overlapping = dayAbs.filter(
-      (x) => toMin(x.start_time) < b && toMin(x.end_time) > a
-    );
-    const ids = new Set(overlapping.map((x) => x.student_id));
-    ids.add(studentId);
-    if (ids.size > MAX_MISSING) {
-      const others = overlapping.filter((x) => x.student_id !== studentId);
-      const last = violations[violations.length - 1];
-      if (last && last.to === a) {
-        last.to = b;
-        last.maxCount = Math.max(last.maxCount, ids.size);
-        for (const o of others) {
-          if (!last.others.some((v) => v.id === o.id)) last.others.push(o);
-        }
-      } else {
-        violations.push({ from: a, to: b, maxCount: ids.size, others });
-      }
-    }
-  }
-  for (const v of violations) {
-    v.others.sort((x, y) =>
-      nameOf(x).localeCompare(nameOf(y), 'he'));
-  }
-  return { violations, sameStudent };
+function renderByRole() {
+  renderConnStatus();
+  const s = state.session;
+  if (!s) { renderLoginList(); return; }
+  if (s.isAdmin) { renderAdminAll(); return; }
+  renderStudentAll();
 }
 
-/* ============================================================
-   רינדור
-   ============================================================ */
-function renderAll() {
-  renderConnStatus();
+function renderAdminAll() {
   renderDashboard();
+  renderHub();
   renderTimeline();
   renderDayList();
+  renderAdminFormPreview();
   renderStudentSearchState();
   if (isModalOpen('#modal-manage')) renderStudentsList();
 }
 
+function renderStudentAll() {
+  renderMyAbsences();
+  updateStudentQuotaCard();
+}
+
 function renderConnStatus() {
+  const errBox = $('#load-error');
+  if (errBox) errBox.classList.toggle('hidden', !state.loadError);
   const dot = $('#conn-dot'), txt = $('#conn-text');
   if (!dot) return;
   if (state.loadError) {
@@ -243,17 +518,19 @@ function renderConnStatus() {
   }
 }
 
-/* שעון + לוח בקרה */
+/* שעון + לוח בקרה (מנהל) */
 let lastMinute = -1;
 function renderClock() {
   const now = new Date();
-  $('#now-time').textContent = new Intl.DateTimeFormat('he-IL', {
+  const tEl = $('#now-time');
+  if (!tEl) return;
+  tEl.textContent = new Intl.DateTimeFormat('he-IL', {
     hour: '2-digit', minute: '2-digit',
   }).format(now);
   $('#now-date').textContent = fmtHeDate(dateToStr(now));
   if (now.getMinutes() !== lastMinute) {
     lastMinute = now.getMinutes();
-    renderDashboard();
+    if (state.session && state.session.isAdmin) renderDashboard();
   }
 }
 
@@ -310,6 +587,55 @@ function renderDashboard() {
   }
 }
 
+/* ---------- מוקד חריגות (מנהל) ---------- */
+function renderHub() {
+  const wrap = $('#violations-hub');
+  if (!wrap) return;
+  const byDate = new Map();
+  for (const a of state.futureAbsences) {
+    if (!byDate.has(a.absence_date)) byDate.set(a.absence_date, []);
+    byDate.get(a.absence_date).push(a);
+  }
+  const entries = [...byDate.entries()]
+    .sort((x, y) => (x[0] < y[0] ? -1 : 1))
+    .map(([d, abs]) => ({ date: d, vols: scanDayViolations(abs) }))
+    .filter((e) => e.vols.length > 0);
+
+  if (!entries.length) {
+    wrap.innerHTML = `
+      <div class="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-emerald-700 text-sm font-bold">
+        ✅ מוקד חריגות: אין חריגות מתוכננות מהיום והלאה
+      </div>`;
+    return;
+  }
+  wrap.innerHTML = `
+    <div class="rounded-xl bg-rose-50 border-2 border-rose-400 p-4">
+      <div class="font-extrabold text-rose-700 text-sm mb-2">
+        🚨 מוקד חריגות — מהיום והלאה (${entries.length} ${entries.length === 1 ? 'יום עם חריגות' : 'ימים עם חריגות'})
+      </div>
+      <div class="space-y-2">
+        ${entries.map((e) => `
+          <div class="rounded-lg bg-white border border-rose-200 p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="font-bold text-sm">
+                ${dateLabel(e.date) ? `<span class="chip bg-rose-100 border-rose-300 text-rose-700 mr-1">${dateLabel(e.date)}</span> ` : ''}${esc(fmtHeDate(e.date, { weekday: 'long', day: 'numeric', month: 'long' }))}
+              </div>
+              <button class="btn-outline text-xs" data-jump-date="${e.date}">📅 טפל בציר הזמן</button>
+            </div>
+            ${e.vols.map((v) => `
+              <div class="mt-2 text-sm">
+                <span dir="ltr" class="font-extrabold text-rose-700">${minToHHMM(v.from)}–${minToHHMM(v.to)}</span>
+                <span class="font-bold text-rose-600">${v.maxCount}/${MAX_MISSING} חסרים</span>
+                <span class="flex flex-wrap gap-1 mt-1">
+                  ${v.members.map((m) => `<span class="chip bg-rose-50 border-rose-200 text-slate-700">${esc(nameOf(m))}</span>`).join('')}
+                </span>
+              </div>`).join('')}
+          </div>`).join('')}
+      </div>
+    </div>`;
+}
+
+/* ---------- ציר זמן ורשימת יום (מנהל) ---------- */
 function renderTimeline() {
   const dateStr = state.selectedDate;
   $('#timeline-date').value = dateStr;
@@ -401,14 +727,15 @@ function renderDayList() {
 }
 
 /* ============================================================
-   טופס הוספת/עריכת היעדרות
+   טופס הוספת/עריכת היעדרות (מנהל)
    ============================================================ */
 function buildTimeOptions() {
-  const startSel = $('#start-time'), endSel = $('#end-time');
-  for (let m = DAY_START_MIN; m <= DAY_END_MIN; m += 15) {
-    const t = minToHHMM(m);
-    startSel.add(new Option(t, t));
-    endSel.add(new Option(t, t));
+  for (const selId of ['#start-time', '#end-time', '#s-start-time', '#s-end-time']) {
+    const sel = $(selId);
+    for (let m = DAY_START_MIN; m <= DAY_END_MIN; m += 15) {
+      const t = minToHHMM(m);
+      sel.add(new Option(t, t));
+    }
   }
 }
 
@@ -436,11 +763,11 @@ function resetForm() {
   $('#cancel-edit').classList.add('hidden');
   $('#form-card').classList.remove('editing');
   renderStudentSearchState();
+  renderAdminFormPreview();
 }
 
 function renderStudentSearchState() {
   const input = $('#student-search');
-  // אם התלמיד הנבחר נמחק מהרשימה — נקה בחירה
   if (state.selectedStudentId && !state.studentById.has(state.selectedStudentId)) {
     state.selectedStudentId = null;
     input.value = '';
@@ -470,6 +797,68 @@ function renderStudentDropdown() {
   dd.classList.remove('hidden');
 }
 
+/* חיווי חי בטופס המנהל */
+function renderAdminFormPreview() {
+  const wrap = $('#admin-form-preview');
+  if (!wrap) return;
+  const dateStr = $('#absence-date').value;
+  const sV = $('#start-time').value, eV = $('#end-time').value;
+  if (!dateStr || !sV || !eV) { wrap.innerHTML = ''; return; }
+  if (!isTrackingDay(dateStr)) {
+    wrap.innerHTML = `
+      <div class="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5 text-sm text-slate-500 font-semibold">
+        🏖️ אין מעקב ביום זה (שישי/שבת)
+      </div>`;
+    return;
+  }
+  const startMin = toMin(sV), endMin = toMin(eV);
+  if (endMin <= startMin) {
+    wrap.innerHTML = `
+      <div class="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2.5 text-sm text-amber-700 font-semibold">
+        שעת הסיום חייבת להיות אחרי שעת ההתחלה
+      </div>`;
+    return;
+  }
+  const existing = state.dayAbsences.get(dateStr) || [];
+  if (!state.selectedStudentId) {
+    const ids = new Set(existing
+      .filter((a) => toMin(a.start_time) < endMin && toMin(a.end_time) > startMin)
+      .map((a) => a.student_id));
+    const st = countStatus(ids.size);
+    wrap.innerHTML = `
+      <div class="rounded-xl border-2 px-3 py-2.5 text-sm font-bold ${STATUS_BOX[st]}">
+        כרגע רשומים בשעות הנבחרות: ${ids.size} תלמידים${ids.size > MAX_MISSING ? ' — כבר עכשיו חריגה!' : ''}${ids.size === MAX_MISSING ? ' — מכסה מלאה' : ''}
+        <div class="text-[11px] font-semibold opacity-70 mt-0.5">בחר תלמיד לחיווי כולל אותו</div>
+      </div>`;
+    return;
+  }
+  const proj = projectRange({
+    studentId: state.selectedStudentId,
+    startMin, endMin, existing, excludeId: state.editingId,
+  });
+  const stName = nameOf({ student_id: state.selectedStudentId });
+  const st = countStatus(proj.maxTotal);
+  if (proj.violations.length) {
+    wrap.innerHTML = `
+      <div class="rounded-xl border-2 border-rose-400 bg-rose-50 text-rose-700 px-3 py-2.5">
+        <div class="text-sm font-extrabold">🔴 ${proj.maxTotal} / ${MAX_MISSING} — השמירה תיצור חריגה!</div>
+        ${proj.violations.map((v) => `
+          <div class="text-xs font-bold mt-1">
+            <span dir="ltr">${minToHHMM(v.from)}–${minToHHMM(v.to)}</span>: ${v.maxCount}/${MAX_MISSING} חסרים
+            <span class="flex flex-wrap gap-1 mt-1">
+              ${v.others.map((o) => `<span class="chip bg-white border-rose-200 text-slate-700">${esc(nameOf(o))}</span>`).join('')}
+            </span>
+          </div>`).join('')}
+        <div class="text-[11px] font-semibold opacity-70 mt-1">ניתן לשמור בכל זאת — יופיע אישור מפורט.</div>
+      </div>`;
+  } else {
+    wrap.innerHTML = `
+      <div class="rounded-xl border-2 px-3 py-2.5 text-sm font-bold ${STATUS_BOX[st]}">
+        ${st === 'ok' ? '🟢' : '🟠'} ${proj.maxTotal} / ${MAX_MISSING} בשיא (כולל ${esc(stName)}) — ${STATUS_LABEL[st]}
+      </div>`;
+  }
+}
+
 function startEdit(id) {
   const a = [...state.dayAbsences.values()].flat().find((x) => x.id === id);
   if (!a) return;
@@ -486,6 +875,7 @@ function startEdit(id) {
   $('#cancel-edit').classList.remove('hidden');
   $('#form-card').classList.add('editing');
   renderStudentSearchState();
+  renderAdminFormPreview();
   $('#form-card').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
@@ -630,8 +1020,263 @@ function onDeleteAbsence(id) {
   });
 }
 
+async function selectDate(dateStr) {
+  state.selectedDate = dateStr || todayStr();
+  if (!state.dayAbsences.has(state.selectedDate)) {
+    try { await fetchAbsences(state.selectedDate); } catch (e) { state.loadError = true; }
+  }
+  renderTimeline();
+  renderDayList();
+  if (isModalOpen('#modal-manage')) renderStudentsList();
+}
+
 /* ============================================================
-   ניהול תלמידים
+   ממשק תלמיד
+   ============================================================ */
+function resetStudentForm() {
+  state.editingId = null;
+  $('#student-absence-form').reset();
+  const { start, end } = defaultTimes();
+  $('#s-start-time').value = minToHHMM(start);
+  $('#s-end-time').value = minToHHMM(end);
+  $('#s-date').value = todayStr();
+  $('#s-submit').textContent = 'שמור היעדרות';
+  $('#s-cancel-edit').classList.add('hidden');
+  updateStudentQuotaCard();
+}
+
+function readStudentPayload() {
+  const dateStr = $('#s-date').value;
+  const sV = $('#s-start-time').value, eV = $('#s-end-time').value;
+  const reason = $('#s-reason').value.trim();
+  if (!dateStr) return { error: 'בחר תאריך' };
+  if (!sV || !eV) return { error: 'בחר שעות' };
+  const startMin = toMin(sV), endMin = toMin(eV);
+  if (endMin <= startMin) return { error: 'שעת הסיום חייבת להיות אחרי שעת ההתחלה' };
+  if (startMin < DAY_START_MIN || endMin > DAY_END_MIN) {
+    return { error: 'השעות חייבות להיות בטווח 08:30–18:00' };
+  }
+  return { payload: { dateStr, startMin, endMin, reason } };
+}
+
+/* כרטיס מכסה חי לשעות שנבחרו — מספרים בלבד, בלי שמות */
+let quotaCardToken = 0;
+async function updateStudentQuotaCard() {
+  const wrap = $('#student-quota-card');
+  if (!wrap) return;
+  if (!state.session || state.session.isAdmin) { wrap.innerHTML = ''; return; }
+  const dateStr = $('#s-date').value;
+  const sV = $('#s-start-time').value, eV = $('#s-end-time').value;
+  if (!dateStr || !sV || !eV) { wrap.innerHTML = ''; return; }
+  if (!isTrackingDay(dateStr)) {
+    wrap.innerHTML = `
+      <div class="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2.5 text-sm text-slate-500 font-semibold">
+        🏖️ אין מעקב ביום זה (שישי/שבת). ימי המעקב: ראשון–חמישי.
+      </div>`;
+    return;
+  }
+  const startMin = toMin(sV), endMin = toMin(eV);
+  if (endMin <= startMin) {
+    wrap.innerHTML = `
+      <div class="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2.5 text-sm text-amber-700 font-semibold">
+        שעת הסיום חייבת להיות אחרי שעת ההתחלה
+      </div>`;
+    return;
+  }
+  const token = ++quotaCardToken;
+  let intervals = [];
+  try { intervals = await getIntervals(dateStr); } catch (e) { intervals = []; }
+  if (token !== quotaCardToken) return; // בקשה חדשה יותר הקדימה
+  const inRange = intervals.filter(
+    (iv) => toMin(iv.iv_start) < endMin && toMin(iv.iv_end) > startMin
+  );
+  const maxOthers = inRange.reduce((m, iv) => Math.max(m, Number(iv.others) || 0), 0);
+  const maxTotal = maxOthers + 1;
+  const st = countStatus(maxTotal);
+  const vols = studentViolationsFromIntervals(intervals, startMin, endMin);
+  wrap.innerHTML = `
+    <div class="rounded-xl border-2 p-4 ${STATUS_BOX[st]}">
+      <div class="text-xs font-bold opacity-80">סטטוס המכסה לשעות שבחרת (בשיא)</div>
+      <div class="text-3xl font-extrabold mt-0.5">${maxTotal} / ${MAX_MISSING}</div>
+      <div class="text-xs font-semibold opacity-80">כולל אותך · מתעדכן בזמן אמת</div>
+      ${vols.length ? `
+        <div class="mt-2 space-y-1">
+          ${vols.map((v) => `
+            <div class="text-sm font-extrabold">
+              ⚠️ חריגה בשעות <span dir="ltr">${minToHHMM(v.from)}–${minToHHMM(v.to)}</span>: ${v.max}/${MAX_MISSING} חסרים
+            </div>`).join('')}
+        </div>` : `
+        <div class="mt-1 text-xs font-bold">✅ הרישום שלך בתוך המכסה</div>`}
+      <div class="mt-2 text-[11px] opacity-70 font-semibold">מתוך פרטיות התלמידים — לא מוצגים שמות אחרים.</div>
+    </div>`;
+}
+
+async function onSubmitStudentAbsence(e) {
+  e.preventDefault();
+  if (!state.session || state.session.isAdmin) return;
+  const { error, payload } = readStudentPayload();
+  if (error) { toast(error, 'error'); return; }
+  if (!isTrackingDay(payload.dateStr)) {
+    toast('ימי המעקב הם ראשון–חמישי בלבד', 'error');
+    return;
+  }
+  if (!state.editingId) {
+    const overlap = state.myAbsences.some((a) =>
+      a.absence_date === payload.dateStr &&
+      toMin(a.start_time) < payload.endMin && toMin(a.end_time) > payload.startMin);
+    if (overlap) toast('הערה: קיימת כבר היעדרות חופפת לך ביום זה', 'info');
+  }
+  const row = {
+    student_id: state.session.studentId,
+    absence_date: payload.dateStr,
+    start_time: minToHHMM(payload.startMin),
+    end_time: minToHHMM(payload.endMin),
+    reason: payload.reason || null,
+  };
+  try {
+    let err;
+    if (state.editingId) {
+      ({ error: err } = await db.from('shiur_absences').update(row).eq('id', state.editingId));
+    } else {
+      ({ error: err } = await db.from('shiur_absences').insert(row));
+    }
+    if (err) throw err;
+  } catch (e2) {
+    toast('השמירה נכשלה: ' + e2.message, 'error');
+    return;
+  }
+  const wasEditing = !!state.editingId;
+  resetStudentForm();
+  state.intervalCache.delete(payload.dateStr);
+  await refreshData();
+  // בדיקת חריגה מול הנתונים העדכניים לאחר השמירה
+  let post = [];
+  try { post = await getIntervals(payload.dateStr); } catch (_) { post = []; }
+  const vols = studentViolationsFromIntervals(post, payload.startMin, payload.endMin);
+  if (vols.length) {
+    const max = Math.max(...vols.map((v) => v.max));
+    const msg = buildWhatsAppText({
+      name: state.session.name,
+      dateStr: payload.dateStr,
+      startMin: payload.startMin,
+      endMin: payload.endMin,
+      reason: payload.reason,
+      maxCount: max,
+      ranges: vols,
+    });
+    openWhatsAppModal(msg);
+    window.open(waLink(msg), '_blank'); // ניסיון פתיחה אוטומטי (עלולה להיחסם — הכפתור הירוק זמין)
+  } else {
+    toast(wasEditing ? 'ההיעדרות עודכנה בהצלחה' : 'ההיעדרות נשמרה בהצלחה', 'success');
+  }
+}
+
+function renderMyAbsences() {
+  const wrap = $('#my-absences-list');
+  if (!wrap) return;
+  $('#my-absences-count').textContent = `${state.myAbsences.length} היעדרויות רשומות`;
+  if (!state.myAbsences.length) {
+    wrap.innerHTML = `
+      <div class="rounded-xl bg-slate-50 border border-dashed border-slate-300 px-4 py-6 text-center text-sm text-slate-500 font-semibold">
+        עדיין לא רשמת היעדרויות
+      </div>`;
+    return;
+  }
+  const rows = state.myAbsences.slice().sort((a, b) =>
+    b.absence_date.localeCompare(a.absence_date) ||
+    toMin(a.start_time) - toMin(b.start_time));
+  wrap.innerHTML = rows.map((a) => {
+    const intervals = state.intervalCache.get(a.absence_date) || [];
+    const vols = studentViolationsFromIntervals(intervals, toMin(a.start_time), toMin(a.end_time));
+    const dl = dateLabel(a.absence_date);
+    const tags = vols.length ? `
+      <div class="mt-1.5 flex flex-wrap gap-1 items-center">
+        ${vols.map((v) => `
+          <span class="chip bg-rose-100 border-rose-300 text-rose-700 font-bold">
+            ⚠️ <span dir="ltr">${minToHHMM(v.from)}–${minToHHMM(v.to)}</span> · ${v.max}/${MAX_MISSING}
+          </span>`).join('')}
+        <button class="btn-outline text-xs !bg-emerald-50 !border-emerald-300 !text-emerald-700"
+          data-act="wa-absence" data-id="${a.id}">💬 עדכן את עמוס בווטסאפ</button>
+      </div>` : '';
+    return `
+      <div class="flex items-center gap-3 rounded-xl border ${vols.length ? 'border-rose-300 bg-rose-50/60' : 'border-slate-200 bg-slate-50'} px-3 py-2.5" data-absence-id="${a.id}">
+        <div class="flex-1 min-w-0">
+          <div class="font-bold text-sm">
+            ${dl ? `<span class="chip bg-slate-200 border-slate-300 text-slate-600 mr-1">${dl}</span> ` : ''}${esc(fmtHeDate(a.absence_date, { weekday: 'long', day: 'numeric', month: 'long' }))}
+          </div>
+          <div class="text-xs text-slate-500 mt-0.5" dir="ltr">${minToHHMM(toMin(a.start_time))} – ${minToHHMM(toMin(a.end_time))}</div>
+          ${a.reason ? `<div class="mt-1"><span class="chip bg-indigo-50 border-indigo-200 text-indigo-700">📌 ${esc(a.reason)}</span></div>` : ''}
+          ${tags}
+        </div>
+        <div class="flex gap-1.5 shrink-0">
+          <button class="btn-outline px-2.5 py-1.5 text-xs" data-act="edit-my" data-id="${a.id}">✏️ ערוך</button>
+          <button class="btn-outline px-2.5 py-1.5 text-xs !text-rose-600 !border-rose-200 hover:!bg-rose-50" data-act="del-my" data-id="${a.id}">🗑️ מחק</button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function editMyAbsence(id) {
+  const a = state.myAbsences.find((x) => x.id === id);
+  if (!a) return;
+  state.editingId = id;
+  $('#s-date').value = a.absence_date;
+  $('#s-start-time').value = a.start_time.slice(0, 5);
+  $('#s-end-time').value = a.end_time.slice(0, 5);
+  $('#s-reason').value = a.reason || '';
+  $('#s-submit').textContent = 'שמור שינויים';
+  $('#s-cancel-edit').classList.remove('hidden');
+  updateStudentQuotaCard();
+  $('#student-absence-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function onDeleteMyAbsence(id) {
+  const a = state.myAbsences.find((x) => x.id === id);
+  if (!a) return;
+  openConfirm({
+    title: '🗑️ מחיקת היעדרות',
+    bodyHtml: `למחוק את ההיעדרות שלך ביום ${fmtHeDate(a.absence_date, { weekday: 'long', day: 'numeric', month: 'long' })}, <span dir="ltr" class="font-bold whitespace-nowrap">${minToHHMM(toMin(a.start_time))}–${minToHHMM(toMin(a.end_time))}</span>?`,
+    okText: 'מחק',
+    onOk: async () => {
+      try {
+        const { error } = await db.from('shiur_absences').delete().eq('id', id);
+        if (error) throw error;
+        toast('ההיעדרות נמחקה', 'success');
+        await refreshData();
+      } catch (e) {
+        toast('המחיקה נכשלה: ' + e.message, 'error');
+      }
+    },
+  });
+}
+
+function sendAbsenceWhatsApp(id) {
+  const a = state.myAbsences.find((x) => x.id === id);
+  if (!a) return;
+  const intervals = state.intervalCache.get(a.absence_date) || [];
+  const vols = studentViolationsFromIntervals(intervals, toMin(a.start_time), toMin(a.end_time));
+  if (!vols.length) { toast('אין חריגה בשעות אלו כרגע', 'info'); return; }
+  const max = Math.max(...vols.map((v) => v.max));
+  const msg = buildWhatsAppText({
+    name: state.session.name,
+    dateStr: a.absence_date,
+    startMin: toMin(a.start_time),
+    endMin: toMin(a.end_time),
+    reason: a.reason,
+    maxCount: max,
+    ranges: vols,
+  });
+  window.open(waLink(msg), '_blank', 'noopener');
+}
+
+function openWhatsAppModal(msg) {
+  $('#wa-message-preview').textContent = msg;
+  $('#wa-send-btn').href = waLink(msg);
+  openModal('#modal-whatsapp');
+}
+
+/* ============================================================
+   ניהול תלמידים (מנהל)
    ============================================================ */
 function isModalOpen(sel) {
   return !$(sel).classList.contains('hidden');
@@ -775,15 +1420,56 @@ function toast(msg, type = 'info') {
    קישור אירועים
    ============================================================ */
 function bindEvents() {
-  // טופס היעדרות
+  /* --- התחברות --- */
+  $('#login-search').addEventListener('input', renderLoginList);
+  $('#login-list').addEventListener('click', (e) => {
+    const opt = e.target.closest('.login-option');
+    if (opt) onLoginPick(opt.dataset.name, opt.dataset.id);
+  });
+  $('#admin-login-form').addEventListener('submit', onAdminLoginSubmit);
+  $('#admin-login-cancel').addEventListener('click', onAdminLoginCancel);
+  $('#btn-logout').addEventListener('click', logout);
+
+  /* --- ממשק תלמיד --- */
+  $('#student-switch').addEventListener('click', logout);
+  $('#student-absence-form').addEventListener('submit', onSubmitStudentAbsence);
+  $('#s-all-day').addEventListener('click', () => {
+    $('#s-start-time').value = minToHHMM(DAY_START_MIN);
+    $('#s-end-time').value = minToHHMM(DAY_END_MIN);
+    updateStudentQuotaCard();
+  });
+  $('#s-cancel-edit').addEventListener('click', resetStudentForm);
+  for (const id of ['#s-date', '#s-start-time', '#s-end-time']) {
+    $(id).addEventListener('change', updateStudentQuotaCard);
+  }
+  $('#my-absences-list').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    if (btn.dataset.act === 'edit-my') editMyAbsence(btn.dataset.id);
+    if (btn.dataset.act === 'del-my') onDeleteMyAbsence(btn.dataset.id);
+    if (btn.dataset.act === 'wa-absence') sendAbsenceWhatsApp(btn.dataset.id);
+  });
+
+  /* --- טופס מנהל --- */
   $('#absence-form').addEventListener('submit', onSubmitAbsence);
   $('#btn-all-day').addEventListener('click', () => {
     $('#start-time').value = minToHHMM(DAY_START_MIN);
     $('#end-time').value = minToHHMM(DAY_END_MIN);
+    renderAdminFormPreview();
   });
   $('#cancel-edit').addEventListener('click', resetForm);
+  $('#absence-date').addEventListener('change', async (e) => {
+    const d = e.target.value;
+    if (d && !state.dayAbsences.has(d)) {
+      try { await fetchAbsences(d); } catch (_) { state.loadError = true; }
+    }
+    renderAdminFormPreview();
+  });
+  for (const id of ['#start-time', '#end-time']) {
+    $(id).addEventListener('change', renderAdminFormPreview);
+  }
 
-  // חיפוש תלמיד
+  /* --- חיפוש תלמיד (מנהל) --- */
   const search = $('#student-search');
   search.addEventListener('focus', renderStudentDropdown);
   search.addEventListener('input', renderStudentDropdown);
@@ -807,24 +1493,16 @@ function bindEvents() {
     search.value = opt.dataset.name;
     $('#student-dropdown').classList.add('hidden');
     renderStudentSearchState();
+    renderAdminFormPreview();
   });
 
-  // ניווט תאריכים
-  async function selectDate(dateStr) {
-    state.selectedDate = dateStr || todayStr();
-    if (!state.dayAbsences.has(state.selectedDate)) {
-      try { await fetchAbsences(state.selectedDate); } catch (e) { state.loadError = true; }
-    }
-    renderTimeline();
-    renderDayList();
-    if (isModalOpen('#modal-manage')) renderStudentsList();
-  }
+  /* --- ניווט תאריכים (מנהל) --- */
   $('#btn-yesterday').addEventListener('click', () => selectDate(addDaysStr(state.selectedDate, -1)));
   $('#btn-tomorrow').addEventListener('click', () => selectDate(addDaysStr(state.selectedDate, 1)));
   $('#btn-today').addEventListener('click', () => selectDate(todayStr()));
   $('#timeline-date').addEventListener('change', (e) => selectDate(e.target.value));
 
-  // רשימת היעדרויות (delegation)
+  /* --- רשימת היעדרויות (מנהל) --- */
   $('#day-list').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-act]');
     if (!btn) return;
@@ -832,7 +1510,15 @@ function bindEvents() {
     if (btn.dataset.act === 'del-absence') onDeleteAbsence(btn.dataset.id);
   });
 
-  // מודאל ניהול תלמידים
+  /* --- מוקד חריגות: קפיצה לתאריך --- */
+  $('#violations-hub').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-jump-date]');
+    if (!btn) return;
+    await selectDate(btn.dataset.jumpDate);
+    $('#timeline-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  /* --- מודאל ניהול תלמידים --- */
   $('#btn-manage').addEventListener('click', openManageModal);
   $('#manage-close').addEventListener('click', () => closeModal('#modal-manage'));
   $('#add-student-form').addEventListener('submit', async (e) => {
@@ -850,7 +1536,7 @@ function bindEvents() {
     if (e.target === e.currentTarget) closeModal('#modal-manage');
   });
 
-  // מודאל אישור
+  /* --- מודאל אישור --- */
   $('#confirm-ok').addEventListener('click', async () => {
     const fn = confirmAction;
     confirmAction = null;
@@ -868,12 +1554,19 @@ function bindEvents() {
     }
   });
 
-  // Esc סוגר מודאלים
+  /* --- מודאל ווטסאפ --- */
+  $('#wa-close').addEventListener('click', () => closeModal('#modal-whatsapp'));
+  $('#modal-whatsapp').addEventListener('pointerdown', (e) => {
+    if (e.target === e.currentTarget) closeModal('#modal-whatsapp');
+  });
+
+  /* --- Esc סוגר מודאלים --- */
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       confirmAction = null;
       closeModal('#modal-manage');
       closeModal('#modal-confirm');
+      closeModal('#modal-whatsapp');
     }
   });
 }
@@ -884,11 +1577,13 @@ function bindEvents() {
 async function init() {
   buildTimeOptions();
   resetForm();
+  resetStudentForm();
   $('#timeline-date').value = state.selectedDate;
   bindEvents();
   renderClock();
   setInterval(renderClock, 1000);
-  await refreshData();
+  await refreshData();     // טעינת רשימת התלמידים למסך הזיהוי
+  restoreSession();        // סשן שמור? ממשיכים ישירות
   initRealtime();
 }
 

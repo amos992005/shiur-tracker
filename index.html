@@ -62,17 +62,24 @@
 <body class="bg-slate-100 font-sans text-slate-800 min-h-screen">
   <!-- כותרת עליונה -->
   <header class="sticky top-0 z-40 bg-gradient-to-l from-indigo-600 to-violet-600 text-white shadow-lg">
-    <div class="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
+    <div class="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-2">
       <div class="flex items-center gap-2 min-w-0">
         <span class="text-2xl leading-none">📚</span>
         <h1 class="text-base sm:text-lg font-bold truncate">מעקב נוכחות · שיעור הישיבה</h1>
       </div>
-      <div class="flex items-center gap-2 shrink-0">
+      <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
         <span id="conn-status" class="hidden sm:flex items-center gap-1.5 bg-white/15 rounded-full px-3 py-1.5 text-xs font-bold">
           <span id="conn-dot" class="w-2 h-2 rounded-full bg-amber-400"></span>
           <span id="conn-text">מתחבר…</span>
         </span>
-        <button id="btn-manage" class="bg-white text-indigo-700 rounded-full px-3.5 py-1.5 text-sm font-bold hover:bg-indigo-50 active:scale-95 transition shadow">
+        <span id="user-chip" class="hidden inline-flex items-center gap-1.5 bg-white/15 rounded-full px-3 py-1.5 text-xs font-bold max-w-[190px]">
+          <span id="user-chip-name" class="truncate"></span>
+          <span id="user-chip-role" class="bg-white/25 rounded-full px-1.5 text-[10px] shrink-0"></span>
+        </span>
+        <button id="btn-logout" class="hidden inline-flex items-center gap-1 bg-white/15 hover:bg-white/25 text-white rounded-full px-3 py-1.5 text-xs font-bold transition" title="החלף משתמש / התנתק">
+          🚪<span class="hidden md:inline">החלף משתמש / התנתק</span>
+        </button>
+        <button id="btn-manage" class="hidden bg-white text-indigo-700 rounded-full px-3.5 py-1.5 text-sm font-bold hover:bg-indigo-50 active:scale-95 transition shadow">
           👥 ניהול תלמידים
         </button>
       </div>
@@ -86,103 +93,196 @@
     </div>
   </div>
 
-  <main class="max-w-6xl mx-auto px-4 py-5 space-y-5">
+  <main class="max-w-6xl mx-auto px-4 py-5">
 
-    <!-- א. לוח בקרה בזמן אמת -->
-    <section id="dashboard" class="card p-5">
-      <div class="flex flex-col sm:flex-row gap-4 items-stretch">
-        <div class="flex-1 flex flex-col justify-center">
-          <div id="now-date" class="text-sm text-slate-500 font-semibold">…</div>
-          <div id="now-time" class="text-4xl sm:text-5xl font-extrabold tracking-tight mt-0.5">…</div>
-          <div class="mt-1.5 text-xs text-slate-400 font-semibold">ימי מעקב: ראשון–חמישי · 08:30–18:00 · מותרים עד 5 חסרים</div>
-        </div>
-        <div id="status-box" class="rounded-2xl border-2 p-4 min-w-[170px] flex flex-col items-center justify-center text-center transition-colors bg-emerald-50 border-emerald-400 text-emerald-700">
-          <div id="status-count" class="text-4xl sm:text-[2.6rem] font-extrabold leading-tight">—</div>
-          <div id="status-label" class="text-sm font-bold mt-0.5">כרגע חסרים</div>
-          <div id="status-sub" class="text-[11px] mt-1 opacity-80 font-semibold">מתוך 5 מותרים</div>
+    <!-- ===== מסך התחברות / זיהוי ===== -->
+    <section id="screen-login" class="hidden">
+      <div class="min-h-[70vh] flex items-center justify-center py-8">
+        <div class="card p-6 w-full max-w-md">
+          <div class="text-center">
+            <div class="text-4xl">📚</div>
+            <h2 class="text-xl font-extrabold mt-2">ברוכים הבאים למעקב הנוכחות</h2>
+            <p class="text-sm text-slate-500 mt-1 font-semibold">בחר את שמך מהרשימה כדי להיכנס</p>
+          </div>
+          <div id="login-pick-panel" class="mt-5">
+            <div class="relative">
+              <input id="login-search" type="text" autocomplete="off" placeholder="חיפוש מהיר…" class="input pr-9" dir="auto" />
+              <span class="absolute top-1/2 -translate-y-1/2 right-3 text-slate-400 text-sm pointer-events-none">🔍</span>
+            </div>
+            <div id="login-count" class="text-xs text-slate-400 font-semibold mt-2 mb-1"></div>
+            <div id="login-list" class="max-h-72 overflow-auto rounded-xl border border-slate-200 divide-y divide-slate-100"></div>
+          </div>
+          <div id="admin-login-panel" class="hidden mt-5">
+            <div class="rounded-xl bg-indigo-50 border border-indigo-200 p-4">
+              <div class="font-bold text-sm">🔐 כניסת מנהל</div>
+              <p class="text-xs text-slate-500 mt-1 font-semibold">נדרש אימות סיסמה כדי להיכנס לממשק המנהל.</p>
+              <form id="admin-login-form" class="mt-3 space-y-2" novalidate>
+                <input id="admin-password-input" type="password" inputmode="numeric" autocomplete="off" placeholder="הזן סיסמה" class="input text-center tracking-widest text-lg" />
+                <div id="admin-login-error" class="hidden text-xs font-bold text-rose-600">❌ סיסמה שגויה, נסה שוב</div>
+                <div class="flex gap-2">
+                  <button type="submit" id="admin-login-submit" class="btn-primary flex-1">כניסה</button>
+                  <button type="button" id="admin-login-cancel" class="btn-ghost">חזרה</button>
+                </div>
+              </form>
+            </div>
+          </div>
         </div>
       </div>
-      <div id="missing-now" class="mt-4"></div>
     </section>
 
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+    <!-- ===== ממשק תלמיד ===== -->
+    <section id="screen-student" class="hidden space-y-5">
+      <div class="card p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-xl font-extrabold">שלום, <span id="student-greet-name">…</span> 👋</h2>
+          <button id="student-switch" class="btn-outline text-sm">🔄 החלף משתמש / התנתק</button>
+        </div>
+        <p class="text-xs text-slate-400 font-semibold mt-1">
+          כאן רושמים היעדרות עבור עצמך בלבד · ימי מעקב: ראשון–חמישי · 08:30–18:00 · מותרים עד 5 חסרים בכל רגע
+        </p>
 
-      <!-- ב. טופס הוספת היעדרות -->
-      <section id="form-card" class="card p-5 lg:col-span-1">
-        <h2 id="form-title" class="text-lg font-bold flex items-center gap-2">➕ הוספת היעדרות</h2>
-        <form id="absence-form" class="mt-4 space-y-4" novalidate>
+        <h3 class="mt-5 font-bold text-slate-700">רישום היעדרות</h3>
+        <form id="student-absence-form" class="mt-3 space-y-4" novalidate>
           <div>
-            <label class="label" for="student-search">תלמיד</label>
-            <div class="relative" id="student-select-wrap">
-              <input id="student-search" type="text" autocomplete="off" placeholder="הקלד לחיפוש תלמיד…"
-                     class="input pr-9" dir="auto" />
-              <span class="absolute top-1/2 -translate-y-1/2 right-3 text-slate-400 text-sm pointer-events-none">🔍</span>
-              <div id="student-dropdown"
-                   class="hidden absolute z-30 mt-1 w-full max-h-60 overflow-auto rounded-xl border border-slate-200 bg-white shadow-xl"></div>
-            </div>
+            <label class="label" for="s-date">תאריך</label>
+            <input id="s-date" type="date" class="input" />
           </div>
-
-          <div>
-            <label class="label" for="absence-date">תאריך</label>
-            <input id="absence-date" type="date" class="input" />
-          </div>
-
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="label" for="start-time">שעת התחלה</label>
-              <select id="start-time" class="input text-center"></select>
+              <label class="label" for="s-start-time">שעת התחלה</label>
+              <select id="s-start-time" class="input text-center"></select>
             </div>
             <div>
-              <label class="label" for="end-time">שעת סיום</label>
-              <select id="end-time" class="input text-center"></select>
+              <label class="label" for="s-end-time">שעת סיום</label>
+              <select id="s-end-time" class="input text-center"></select>
             </div>
           </div>
-
-          <button type="button" id="btn-all-day" class="btn-outline w-full">⚡ כל היום (08:30–18:00)</button>
-
+          <button type="button" id="s-all-day" class="btn-outline w-full">⚡ כל היום (08:30–18:00)</button>
           <div>
-            <label class="label" for="reason">סיבה (לא חובה)</label>
-            <input id="reason" type="text" maxlength="120" placeholder="רופא, חתונה…" class="input" />
+            <label class="label" for="s-reason">סיבה (לא חובה)</label>
+            <input id="s-reason" type="text" maxlength="120" placeholder="רופא, חתונה…" class="input" />
           </div>
-
+          <div id="student-quota-card"></div>
           <div class="flex gap-2">
-            <button type="submit" id="submit-btn" class="btn-primary flex-1">הוסף היעדרות</button>
-            <button type="button" id="cancel-edit" class="btn-ghost hidden">ביטול</button>
+            <button type="submit" id="s-submit" class="btn-primary flex-1">שמור היעדרות</button>
+            <button type="button" id="s-cancel-edit" class="btn-ghost hidden">ביטול</button>
           </div>
-          <p class="text-xs text-slate-400 leading-relaxed">
-            כלל ברזל: מותרים עד 5 חסרים בכל רגע נתון. לפני השמירה המערכת בודקת את כל טווח השעות ותתריע על חריגה מתי ומי מעורב.
-          </p>
         </form>
+      </div>
+
+      <div class="card p-5">
+        <div class="flex items-center justify-between">
+          <h3 class="font-bold text-lg text-slate-700">📖 ההיעדרויות שלי</h3>
+          <span id="my-absences-count" class="text-xs text-slate-400 font-semibold"></span>
+        </div>
+        <div id="my-absences-list" class="mt-3 space-y-2"></div>
+      </div>
+    </section>
+
+    <!-- ===== ממשק מנהל ===== -->
+    <section id="screen-admin" class="hidden space-y-5">
+
+      <!-- מוקד חריגות -->
+      <section id="violations-hub"></section>
+
+      <!-- לוח בקרה בזמן אמת -->
+      <section id="dashboard" class="card p-5">
+        <div class="flex flex-col sm:flex-row gap-4 items-stretch">
+          <div class="flex-1 flex flex-col justify-center">
+            <div id="now-date" class="text-sm text-slate-500 font-semibold">…</div>
+            <div id="now-time" class="text-4xl sm:text-5xl font-extrabold tracking-tight mt-0.5">…</div>
+            <div class="mt-1.5 text-xs text-slate-400 font-semibold">ימי מעקב: ראשון–חמישי · 08:30–18:00 · מותרים עד 5 חסרים</div>
+          </div>
+          <div id="status-box" class="rounded-2xl border-2 p-4 min-w-[170px] flex flex-col items-center justify-center text-center transition-colors bg-emerald-50 border-emerald-400 text-emerald-700">
+            <div id="status-count" class="text-4xl sm:text-[2.6rem] font-extrabold leading-tight">—</div>
+            <div id="status-label" class="text-sm font-bold mt-0.5">כרגע חסרים</div>
+            <div id="status-sub" class="text-[11px] mt-1 opacity-80 font-semibold">מתוך 5 מותרים</div>
+          </div>
+        </div>
+        <div id="missing-now" class="mt-4"></div>
       </section>
 
-      <!-- ג. ציר זמן יומי -->
-      <section id="timeline-card" class="card p-5 lg:col-span-2">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="text-lg font-bold flex items-center gap-2">📅 ציר זמן יומי</h2>
-          <span id="timeline-heb-date" class="text-sm text-slate-500 font-bold"></span>
-        </div>
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
 
-        <div class="mt-3 flex flex-wrap items-center gap-2">
-          <button id="btn-yesterday" class="btn-chip">אתמול</button>
-          <button id="btn-today" class="btn-chip active">היום</button>
-          <button id="btn-tomorrow" class="btn-chip">מחר</button>
-          <input id="timeline-date" type="date" class="input !w-auto" aria-label="בחירת תאריך" />
-        </div>
+        <!-- טופס הוספת היעדרות (מנהל) -->
+        <section id="form-card" class="card p-5 lg:col-span-1">
+          <h2 id="form-title" class="text-lg font-bold flex items-center gap-2">➕ הוספת היעדרות</h2>
+          <form id="absence-form" class="mt-4 space-y-4" novalidate>
+            <div>
+              <label class="label" for="student-search">תלמיד</label>
+              <div class="relative" id="student-select-wrap">
+                <input id="student-search" type="text" autocomplete="off" placeholder="הקלד לחיפוש תלמיד…"
+                       class="input pr-9" dir="auto" />
+                <span class="absolute top-1/2 -translate-y-1/2 right-3 text-slate-400 text-sm pointer-events-none">🔍</span>
+                <div id="student-dropdown"
+                     class="hidden absolute z-30 mt-1 w-full max-h-60 overflow-auto rounded-xl border border-slate-200 bg-white shadow-xl"></div>
+              </div>
+            </div>
 
-        <div id="timeline-summary" class="mt-3 flex flex-wrap gap-2 text-sm"></div>
-        <div id="timeline-slots" class="mt-3 space-y-1.5"></div>
+            <div>
+              <label class="label" for="absence-date">תאריך</label>
+              <input id="absence-date" type="date" class="input" />
+            </div>
 
-        <h3 id="day-list-title" class="mt-7 font-bold text-slate-700">היעדרויות היום הנבחר</h3>
-        <div id="day-list" class="mt-2 space-y-2"></div>
-      </section>
-    </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="label" for="start-time">שעת התחלה</label>
+                <select id="start-time" class="input text-center"></select>
+              </div>
+              <div>
+                <label class="label" for="end-time">שעת סיום</label>
+                <select id="end-time" class="input text-center"></select>
+              </div>
+            </div>
 
-    <footer class="text-center text-xs text-slate-400 pb-6 pt-2 font-semibold">
-      מסונכרן בזמן אמת עם Supabase · 🟢 תקין (0–4) · 🟠 מכסה מלאה (5) · 🔴 חריגה (6+)
-    </footer>
+            <button type="button" id="btn-all-day" class="btn-outline w-full">⚡ כל היום (08:30–18:00)</button>
+
+            <div>
+              <label class="label" for="reason">סיבה (לא חובה)</label>
+              <input id="reason" type="text" maxlength="120" placeholder="רופא, חתונה…" class="input" />
+            </div>
+
+            <div id="admin-form-preview"></div>
+
+            <div class="flex gap-2">
+              <button type="submit" id="submit-btn" class="btn-primary flex-1">הוסף היעדרות</button>
+              <button type="button" id="cancel-edit" class="btn-ghost hidden">ביטול</button>
+            </div>
+            <p class="text-xs text-slate-400 leading-relaxed">
+              כלל ברזל: מותרים עד 5 חסרים בכל רגע נתון. החיווי למעלה מתעדכן בזמן אמת לפי השעות שנבחרו.
+            </p>
+          </form>
+        </section>
+
+        <!-- ציר זמן יומי -->
+        <section id="timeline-card" class="card p-5 lg:col-span-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-lg font-bold flex items-center gap-2">📅 ציר זמן יומי</h2>
+            <span id="timeline-heb-date" class="text-sm text-slate-500 font-bold"></span>
+          </div>
+
+          <div class="mt-3 flex flex-wrap items-center gap-2">
+            <button id="btn-yesterday" class="btn-chip">אתמול</button>
+            <button id="btn-today" class="btn-chip active">היום</button>
+            <button id="btn-tomorrow" class="btn-chip">מחר</button>
+            <input id="timeline-date" type="date" class="input !w-auto" aria-label="בחירת תאריך" />
+          </div>
+
+          <div id="timeline-summary" class="mt-3 flex flex-wrap gap-2 text-sm"></div>
+          <div id="timeline-slots" class="mt-3 space-y-1.5"></div>
+
+          <h3 id="day-list-title" class="mt-7 font-bold text-slate-700">היעדרויות היום הנבחר</h3>
+          <div id="day-list" class="mt-2 space-y-2"></div>
+        </section>
+      </div>
+
+      <footer class="text-center text-xs text-slate-400 pb-6 pt-2 font-semibold">
+        מסונכרן בזמן אמת עם Supabase · 🟢 תקין (0–4) · 🟠 מכסה מלאה (5) · 🔴 חריגה (6+) · ממשק תלמידים מציג מספרים בלבד
+      </footer>
+    </section>
   </main>
 
-  <!-- מודאל: ניהול תלמידים -->
+  <!-- מודאל: ניהול תלמידים (מנהל) -->
   <div id="modal-manage" class="hidden fixed inset-0 z-50 flex items-end sm:items-center justify-center p-3 bg-slate-900/50">
     <div class="bg-white w-full max-w-lg rounded-2xl shadow-2xl max-h-[85vh] flex flex-col animate-pop" role="dialog" aria-modal="true">
       <div class="flex items-center justify-between px-5 py-4 border-b border-slate-100">
@@ -210,6 +310,25 @@
       <div class="px-5 py-4 border-t border-slate-100 flex gap-2">
         <button id="confirm-cancel" class="btn-ghost flex-1">בטל</button>
         <button id="confirm-ok" class="btn-danger flex-1">אישור</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- מודאל: חריגה + ווטסאפ למנהל -->
+  <div id="modal-whatsapp" class="hidden fixed inset-0 z-50 flex items-end sm:items-center justify-center p-3 bg-slate-900/60">
+    <div class="bg-white w-full max-w-lg rounded-2xl shadow-2xl max-h-[85vh] flex flex-col animate-pop" role="alertdialog" aria-modal="true">
+      <div class="px-5 pt-5 pb-4 overflow-auto">
+        <h3 class="font-extrabold text-lg text-rose-700">🚨 ההיעדרות נשמרה אך יצרה חריגה במכסה!</h3>
+        <p class="mt-1 text-sm font-bold text-rose-600">חובה לשלוח עדכון לעמוס כעת 👇</p>
+        <div id="wa-message-preview" class="mt-3 rounded-xl bg-slate-50 border border-slate-200 p-3 text-sm text-slate-700 whitespace-pre-wrap leading-relaxed"></div>
+        <p class="mt-2 text-[11px] text-slate-400 font-semibold">אם חלון הווטסאפ לא נפתח אוטומטית, לחץ על הכפתור הירוק.</p>
+      </div>
+      <div class="px-5 py-4 border-t border-slate-100 flex flex-col sm:flex-row gap-2">
+        <a id="wa-send-btn" href="#" target="_blank" rel="noopener"
+           class="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold text-base px-4 py-3.5 shadow-lg transition active:scale-[.98]">
+          💬 שלח הודעת ווטסאפ לעמוס
+        </a>
+        <button id="wa-close" class="btn-ghost">סגור</button>
       </div>
     </div>
   </div>

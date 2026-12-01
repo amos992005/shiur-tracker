@@ -82,3 +82,55 @@ begin
             ('עמנואל גלקופ'), ('רועי מרקוביץ'), ('שילה מושקוביץ'), ('שמואל גאנץ');
     end if;
 end $$;
+
+-- ============================================================================
+-- v2: פונקציית פרטיות לתלמידים — ספירות מכסה ללא שמות
+-- (יושם באמצעות Supabase Migration: create_shiur_quota_intervals_function)
+-- מרווחי זמן מדויקים בתוך החלון המבוקש, ולכל מרווח מספר התלמידים הייחודיים
+-- החופפים אותו. p_student שולל תלמיד מסוים מהספירה (ממשק התלמיד).
+-- SECURITY INVOKER — רץ תחת ה-role של הקורא, כפוף לאותן מדיניויות RLS.
+-- ============================================================================
+create or replace function public.shiur_quota_intervals(
+    p_date date,
+    p_start time default '08:30',
+    p_end time default '18:00',
+    p_student uuid default null
+)
+returns table (iv_start time, iv_end time, others int)
+language sql
+stable
+set search_path = public
+as $$
+    with ov as (
+        select a.student_id, a.start_time, a.end_time
+        from public.shiur_absences a
+        where a.absence_date = p_date
+          and a.start_time < p_end
+          and a.end_time > p_start
+          and (p_student is null or a.student_id <> p_student)
+    ),
+    bounds as (
+        select distinct b from (
+            select least(p_end, start_time) as b from ov
+            union
+            select greatest(p_start, end_time) from ov
+            union
+            select p_start
+            union
+            select p_end
+        ) u
+        where b >= p_start and b <= p_end
+    ),
+    pairs as (
+        select b as s, lead(b) over (order by b) as e from bounds
+    )
+    select
+        pr.s as iv_start,
+        pr.e as iv_end,
+        (select count(distinct o.student_id) from ov o
+          where o.start_time < pr.e and o.end_time > pr.s)::int as others
+    from pairs pr
+    where pr.e is not null and pr.e > pr.s
+$$;
+
+grant execute on function public.shiur_quota_intervals(date, time, time, uuid) to anon, authenticated;
