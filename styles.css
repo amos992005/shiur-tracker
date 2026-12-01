@@ -1,0 +1,43 @@
+/* Shiur Tracker — CSS משלים (מחוץ ל-Tailwind) */
+
+body {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* כניסה רכה למודאלים */
+.animate-pop { animation: pop 0.18s ease-out; }
+@keyframes pop {
+  from { transform: scale(0.96); opacity: 0; }
+  to   { transform: scale(1); opacity: 1; }
+}
+
+/* התראות צפות */
+.toast-in { animation: toast-in 0.25s ease-out; }
+@keyframes toast-in {
+  from { transform: translateY(10px); opacity: 0; }
+  to   { transform: translateY(0);    opacity: 1; }
+}
+
+/* גלילה עדינה ברשימת התלמידים */
+#student-dropdown::-webkit-scrollbar,
+#modal-manage .overflow-auto::-webkit-scrollbar { width: 6px; }
+#student-dropdown::-webkit-scrollbar-thumb,
+#modal-manage .overflow-auto::-webkit-scrollbar-thumb {
+  background: #cbd5e1; border-radius: 999px;
+}
+
+/* שדה תלמיד שנבחר — טבעת ירוקה עדינה */
+#student-search.has-value { border-color: #34d399; }
+
+/* טופס במצב עריכה — הדגשה */
+#form-card.editing { box-shadow: 0 0 0 2px #a5b4fc; }
+
+/* ציר זמן — קו מחבר בצד ימין (RTL) */
+#timeline-slots { position: relative; }
+
+/* סלקטים ו-input date בגובה אחיד במובייל */
+select, input[type="date"] { min-height: 42px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pop, .toast-in { animation: none; }
+}
