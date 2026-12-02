@@ -64,7 +64,7 @@ function makeStubSupabase({ students, failStudents = false } = {}) {
 }
 
 /* ---------- הרצת תרחיש ---------- */
-async function boot({ students = STUDENTS, failStudents = false, session = null } = {}) {
+async function boot({ students = STUDENTS, failStudents = false, session = null, rawSession, noSupabase = false, noCryptoSubtle = false } = {}) {
   const uncaught = [];   // חריגות בלתי-נתפסות (מה שבאמת חוזרים עליו)
   const consoleErrs = []; // לוגי console.error מכוונים (כולל שגיאות שטופלו)
   const vc = new VirtualConsole();
@@ -81,9 +81,13 @@ async function boot({ students = STUDENTS, failStudents = false, session = null 
   if (!w.crypto || !w.crypto.subtle) {
     try { Object.defineProperty(w, 'crypto', { value: nodeCrypto.webcrypto, configurable: true }); } catch (_) { /* best effort */ }
   }
+  if (noCryptoSubtle) {
+    try { Object.defineProperty(w.crypto, 'subtle', { value: undefined, configurable: true }); } catch (_) { /* best effort */ }
+  }
   w.Element.prototype.scrollIntoView = function () {};
   w.open = () => null; // חלונות פופ-אפ לא נפתחים ב-jsdom
-  w.supabase = { createClient: () => makeStubSupabase({ students, failStudents }) };
+  if (!noSupabase) w.supabase = { createClient: () => makeStubSupabase({ students, failStudents }) };
+  if (rawSession !== undefined) w.localStorage.setItem(SESSION_KEY, rawSession);
   if (session) w.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
 
   // eval משולב: config + app באותו סקופ (consts של config זמינים ל-app)
@@ -215,6 +219,75 @@ async function main() {
     check('S6: no UNCAUGHT exceptions (network error was handled gracefully)',
       errors.length === 0, errors.join(' | '));
     check('S6: handled error was logged deliberately', consoleErrs.length === 2);
+    dom.window.close();
+  }
+
+  /* ---------- תרחיש 7: סשן JSON פגום ב-localStorage → מסך זיהוי ---------- */
+  {
+    const { dom, doc, errors } = await boot({ rawSession: '{not valid json!!' });
+    const vis = visibleScreens(doc);
+    check('S7: corrupt session JSON → login screen', vis.length === 1 && vis[0] === 'screen-login', vis.join(','));
+    check('S7: corrupt session removed from localStorage',
+      dom.window.localStorage.getItem(SESSION_KEY) === null);
+    check('S7: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+  /* ---------- תרחיש 8: סשן במבנה ישן/חסר שדות → מסך זיהוי ---------- */
+  {
+    const { dom, doc, errors } = await boot({ rawSession: JSON.stringify({ foo: 'bar', name: 123, isAdmin: 'yes' }) });
+    const vis = visibleScreens(doc);
+    check('S8: malformed session shape → login screen', vis.length === 1 && vis[0] === 'screen-login', vis.join(','));
+    check('S8: stale session removed from localStorage',
+      dom.window.localStorage.getItem(SESSION_KEY) === null);
+    check('S8: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+  /* ---------- תרחיש 9: CDN של Supabase לא נטען → עדיין מסך זיהוי ---------- */
+  {
+    const { dom, doc, errors } = await boot({ noSupabase: true });
+    const vis = visibleScreens(doc);
+    check('S9: no supabase lib → login screen still visible', vis.length === 1 && vis[0] === 'screen-login', vis.join(','));
+    check('S9: connection-error banner shown',
+      !doc.getElementById('load-error').classList.contains('hidden'));
+    check('S9: no UNCAUGHT exceptions (supabase init failed gracefully)',
+      errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+  /* ---------- תרחיש 10: אין crypto.subtle → כניסת מנהל עובדת עם SHA-256 גיבוי ---------- */
+  {
+    const { dom, w, doc, errors } = await boot({ noCryptoSubtle: true });
+    doc.querySelector('.login-option[data-name="עמוס עובדיה"]')
+      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    doc.getElementById('admin-password-input').value = '215589';
+    doc.getElementById('admin-login-form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 150));
+    const vis = visibleScreens(doc);
+    check('S10: fallback SHA-256 → admin login works', vis.length === 1 && vis[0] === 'screen-admin', vis.join(','));
+    check('S10: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+  /* ---------- תרחיש 11: app.js נכשל לחלוטין — רשת הביטחון ה-inline מציגה מסך ---------- */
+  {
+    const vc = new VirtualConsole();
+    const dom = new JSDOM(html, { url: 'https://amos992005.github.io/shiur-tracker/', runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole: vc });
+    const w = dom.window;
+    // מדמים מצב שבור (cache ישן/קריסת JS): כל המסכים hidden, ואז נזרקת שגיאה.
+    SCREENS.forEach((id) => w.document.getElementById(id).classList.add('hidden'));
+    const safety = w.document.getElementById('safety-net');
+    check('S11: inline safety-net script present in HTML', !!safety);
+    if (safety) {
+      w.eval(safety.textContent);
+      w.dispatchEvent(new w.Event('error'));
+      await new Promise((r) => setTimeout(r, 20));
+      const vis = SCREENS.filter((id) => !w.document.getElementById(id).classList.contains('hidden'));
+      check('S11: safety net restores login screen after total JS failure', vis.length === 1 && vis[0] === 'screen-login', vis.join(','));
+    }
     dom.window.close();
   }
 
