@@ -1233,10 +1233,11 @@ async function saveAbsence(payload) {
 }
 
 /* ============================================================
-   עדכון 1: פתיחת ווטסאפ אוטומטית בעת חריגה (ממשק תלמיד)
+   עדכון 1 (מתוקן): התראת חריגה עם שליחת ווטסאפ ידנית בלבד.
+   אין פתיחה אוטומטית של ווטסאפ — רק המשתמש לוחץ, ורק אז נפתח הקישור.
    ============================================================ */
-let waAutoTimer = null;
-let waFocusHandler = null;
+let waCurrentMessage = null;
+let waSentOnce = false;
 
 function buildOverQuotaWhatsApp(payload, vols) {
   const max = Math.max(...vols.map((v) => v.max));
@@ -1251,95 +1252,54 @@ function buildOverQuotaWhatsApp(payload, vols) {
   });
 }
 
-/* נסיון פתיחה סינכרוני בתוך אירוע הלחיצה — לפני ה-await של השמירה.
-   זה מה שמונע חסימת פופ-אפ בדפדפני מובייל (ה-window נפתח ב-user gesture). */
-function preopenWhatsAppWindow(shouldOpen) {
-  if (!shouldOpen) return null;
-  let w = null;
-  try { w = window.open('', '_blank'); } catch (_) { w = null; }
-  return w || null;
+/* הצגת מודאל החריגה מיד אחרי שמירה/עריכה מוצלחת.
+   המודאל בולט, לא נסגר בלחיצה על הרקע ולא נעלם מעצמו —
+   רק כפתור הווטסאפ (או "סגור") סוגר/מסתיר אותו. */
+function showOverQuotaModal(payload, vols) {
+  const msg = buildOverQuotaWhatsApp(payload, vols);
+  waCurrentMessage = msg;
+  waSentOnce = false;
+
+  const dateTxt = fmtHeDate(payload.dateStr);
+  const rangesHtml = vols.map((v) => `
+    <div class="flex items-center justify-between gap-2 rounded-lg bg-rose-50 border border-rose-200 px-3 py-2">
+      <span dir="ltr" class="font-extrabold text-rose-700">${minToHHMM(v.from)}–${minToHHMM(v.to)}</span>
+      <span class="font-extrabold text-rose-700">${v.max}/${MAX_MISSING}</span>
+    </div>`).join('');
+
+  $('#wa-modal-title').textContent = '⚠️ ההיעדרות נשמרה, אך נוצרה חריגה במכסה';
+  $('#wa-modal-details').innerHTML = `
+    <div class="font-bold text-slate-700">${esc(dateTxt)}</div>
+    <div class="mt-2 space-y-1.5">${rangesHtml}</div>`;
+  $('#wa-modal-instruction').textContent = 'חובה לעדכן את עמוס. לחץ על הכפתור כדי לשלוח לו הודעה בווטסאפ';
+  $('#wa-message-preview').textContent = msg;
+  $('#wa-send-btn').textContent = '📲 שלח הודעת ווטסאפ לעמוס';
+  $('#wa-close').classList.add('hidden');
+  openModal('#modal-whatsapp');
 }
 
-/* הצגת הודעת מעבר קצרה ושמירת מצב למקרה של ניווט באותו טאב.
-   שומרים את המצב כדי שהמסך יישאר הגיוני גם אחרי חזרה מהווטסאפ. */
-function showWhatsAppRedirectNotice() {
-  let el = document.getElementById('wa-redirect-notice');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'wa-redirect-notice';
-    el.className = 'fixed inset-0 z-[90] flex items-center justify-center bg-slate-900/70 p-4';
-    el.innerHTML = `
-      <div class="card p-5 max-w-sm text-center">
-        <div class="text-3xl">💬</div>
-        <div class="font-extrabold text-emerald-700 mt-2">ההיעדרות נשמרה!</div>
-        <div class="text-sm text-slate-600 font-semibold mt-1">פותח ווטסאפ לעדכון עמוס…</div>
-      </div>`;
-    document.body.appendChild(el);
-  }
-  el.classList.remove('hidden');
-  setTimeout(() => { try { el.remove(); } catch (_) { /* ignore */ } }, 2500);
-}
-
-function hideWhatsAppRedirectNotice() {
-  const el = document.getElementById('wa-redirect-notice');
-  if (el) { try { el.remove(); } catch (_) { /* ignore */ } }
-}
-
-/* אחרי שהשמירה הצליחה ויש חריגה: מפנים את החלון שפתחנו מראש ל-wa.me.
-   אם הוא נחסם (null) — נווטים באותו טאב. במקביל מציגים את המודאל
-   רק כשהתלמיד חוזר לטאב (focus/visibilitychange), כגיבוי לשליחה ידנית. */
-function autoOpenWhatsApp(msg, preOpenedWindow) {
-  const url = waLink(msg);
-  showWhatsAppRedirectNotice();
-  let opened = false;
-  if (preOpenedWindow && !preOpenedWindow.closed) {
-    try {
-      preOpenedWindow.location.href = url;
-      opened = true;
-    } catch (_) { opened = false; }
-  }
-  if (opened) {
-    // הפתיחה אוטומטית הצליחה. המודאל הוא גיבוי בלבד ויוצג רק כשתחזור לטאב.
-    armWhatsAppReturnFallback(msg);
-  } else {
-    // חוסם פופ-אפים / לא ניתן היה לפתוח: ניווט ישיר באותו טאב.
-    // ההיעדרות כבר שמורה — התלמיד יחזור עם כפתור "חזרה".
-    try { window.location.href = url; } catch (_) { /* ignore */ }
-    // אם מסיבה כלשהי הניווט לא יצא לפועל, נציג את המודאל כגיבוי.
-    setTimeout(() => {
-      if (!document.hidden) {
-        hideWhatsAppRedirectNotice();
-        if (!isModalOpen('#modal-whatsapp')) openWhatsAppModal(msg);
-      }
-    }, 1500);
-    armWhatsAppReturnFallback(msg);
+/* לחיצה על כפתור הווטסאפ: פתיחה ישירה בתוך ה-handler, ללא await.
+   אחרי הלחיצה משנים את הכפתור ל"שלח שוב" ומציגים "סגור". */
+function onWhatsAppSendClick(e) {
+  e.preventDefault();
+  if (!waCurrentMessage) return;
+  const url = waLink(waCurrentMessage);
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  if (!waSentOnce) {
+    waSentOnce = true;
+    $('#wa-send-btn').textContent = '📲 שלח שוב הודעת ווטסאפ לעמוס';
+    $('#wa-close').classList.remove('hidden');
   }
 }
 
-/* המודאל נשאר פתוח כגיבוי, אבל אם הוא נסגר בטעות — נציג אותו שוב
-   בפעם הראשונה שהתלמיד חוזר לטאב, כדי שלא ישכח לעדכן את עמוס. */
-function armWhatsAppReturnFallback(msg) {
-  clearWhatsAppReturnFallback();
-  const handler = () => {
-    if (!document.hidden) {
-      clearWhatsAppReturnFallback();
-      if (!isModalOpen('#modal-whatsapp')) openWhatsAppModal(msg);
-    }
-  };
-  waFocusHandler = handler;
-  document.addEventListener('visibilitychange', handler);
-  window.addEventListener('focus', handler);
-  clearTimeout(waAutoTimer);
-  waAutoTimer = setTimeout(clearWhatsAppReturnFallback, 10 * 60 * 1000);
-}
-function clearWhatsAppReturnFallback() {
-  clearTimeout(waAutoTimer);
-  waAutoTimer = null;
-  if (waFocusHandler) {
-    document.removeEventListener('visibilitychange', waFocusHandler);
-    window.removeEventListener('focus', waFocusHandler);
-    waFocusHandler = null;
-  }
+function closeWhatsAppModal() {
+  closeModal('#modal-whatsapp');
 }
 
 function onDeleteAbsence(id) {
@@ -1468,15 +1428,6 @@ async function onSubmitStudentAbsence(e) {
       toMin(a.start_time) < payload.endMin && toMin(a.end_time) > payload.startMin);
     if (overlap) toast('הערה: קיימת כבר היעדרות חופפת לך ביום זה', 'info');
   }
-  // האם לפי הנתונים שכבר נטענו לכרטיס המכסה צפויה חריגה?
-  // (בדיקה סינכרונית בלבד — לא מאבדים את ה-user gesture עם await)
-  const preIntervals = state.intervalCache.get(payload.dateStr) || null;
-  const willViolate = preIntervals
-    ? studentViolationsFromIntervals(preIntervals, payload.startMin, payload.endMin).length > 0
-    : false;
-  // פתיחה סינכרונית בתוך אירוע הלחיצה, לפני await — כדי לעקוף חוסמי פופ-אפ.
-  const preOpened = preopenWhatsAppWindow(willViolate);
-
   const isEdit = !!state.editingId;
   // created_at מגיע מהשרת בלבד. ביצירה שולחים created_by; בעריכה לא נוגעים בו.
   const row = {
@@ -1496,7 +1447,6 @@ async function onSubmitStudentAbsence(e) {
     }
     if (err) throw err;
   } catch (e2) {
-    if (preOpened && !preOpened.closed) { try { preOpened.close(); } catch (_) { /* ignore */ } }
     toast('השמירה נכשלה: ' + e2.message, 'error');
     return;
   }
@@ -1509,12 +1459,10 @@ async function onSubmitStudentAbsence(e) {
   try { post = await getIntervals(payload.dateStr); } catch (_) { post = []; }
   const vols = studentViolationsFromIntervals(post, payload.startMin, payload.endMin);
   if (vols.length) {
-    const msg = buildOverQuotaWhatsApp(payload, vols);
-    autoOpenWhatsApp(msg, preOpened);
+    // אין פתיחה אוטומטית של ווטסאפ — רק מודאל בולט עם כפתור.
+    showOverQuotaModal(payload, vols);
   } else {
-    // לא התגלתה חריגה בפועל (או שבוטלה בינתיים) — סוגרים חלון שפתחנו, בלי ווטסאפ.
-    if (preOpened && !preOpened.closed) { try { preOpened.close(); } catch (_) { /* ignore */ } }
-    hideWhatsAppRedirectNotice();
+    // לא התגלתה חריגה בפועל (או שבוטלה בינתיים) — אין מודאל ואין ווטסאפ.
     toast(wasEditing ? 'ההיעדרות עודכנה בהצלחה' : 'ההיעדרות נשמרה בהצלחה', 'success');
   }
 }
@@ -1616,12 +1564,6 @@ function sendAbsenceWhatsApp(id) {
     ranges: vols,
   });
   window.open(waLink(msg), '_blank', 'noopener');
-}
-
-function openWhatsAppModal(msg) {
-  $('#wa-message-preview').textContent = msg;
-  $('#wa-send-btn').href = waLink(msg);
-  openModal('#modal-whatsapp');
 }
 
 /* ============================================================
@@ -1983,11 +1925,9 @@ function bindEvents() {
     }
   });
 
-  /* --- מודאל ווטסאפ --- */
-  $('#wa-close').addEventListener('click', () => closeModal('#modal-whatsapp'));
-  $('#modal-whatsapp').addEventListener('pointerdown', (e) => {
-    if (e.target === e.currentTarget) closeModal('#modal-whatsapp');
-  });
+  /* --- מודאל ווטסאפ: נפתח רק בלחיצה על הכפתור, לא נסגר על הרקע --- */
+  $('#wa-close').addEventListener('click', closeWhatsAppModal);
+  $('#wa-send-btn').addEventListener('click', onWhatsAppSendClick);
 
   /* --- Esc סוגר מודאלים --- */
   document.addEventListener('keydown', (e) => {
