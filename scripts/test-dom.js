@@ -415,9 +415,10 @@ async function main() {
     dom.window.close();
   }
 
-/* ---------- תרחיש 14: עדכון 1 — שמירה עם חריגה פותחת ווטסאפ אוטומטית ---------- */
+/* ---------- תרחיש 14: עדכון 1 (מתוקן) — מודאל חריגה, ווטסאפ רק בלחיצה ---------- */
   {
     const opens = [];
+    const linkClicks = [];
     const dbState = {
       rows: { shiur_students: STUDENTS, shiur_absences: [] },
       intervals: [
@@ -425,11 +426,14 @@ async function main() {
       ],
       inserts: [], updates: [], deletes: [], createdSeq: 0,
     };
-    const fakeWin = { closed: false, location: { href: '' }, close() { this.closed = true; } };
     const { dom, w, doc, errors } = await boot({
       dbState,
-      openImpl: (url) => { opens.push({ type: 'open', url }); return url ? fakeWin : fakeWin; },
+      openImpl: (url) => { opens.push({ type: 'open', url }); return null; },
     });
+    // לכידת ניווט מקישור דינמי (הדרך שבה הכפתור פותח ווטסאפ) ללא ניווט אמיתי ב-jsdom
+    w.HTMLAnchorElement.prototype.click = function () {
+      linkClicks.push(this.href);
+    };
     doc.querySelector('.login-option[data-name="אביעד פלקסין"]')
       .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 120));
@@ -446,30 +450,62 @@ async function main() {
 
     check('S14: student insert sent created_by=student',
       dbState.inserts.length === 1 && dbState.inserts[0].created_by === 'student', JSON.stringify(dbState.inserts));
-    check('S14: pre-opened blank window during click (before await)',
-      opens.some((o) => o.url === ''));
-    check('S14: whatsapp window navigated to wa.me/972502102284',
-      fakeWin.location.href.startsWith('https://wa.me/972502102284?text='), fakeWin.location.href.slice(0, 60));
-    const decoded = decodeURIComponent(fakeWin.location.href.split('text=')[1] || '');
+    check('S14: NO window.open before clicking the button',
+      opens.length === 0, JSON.stringify(opens));
+    check('S14: NO link navigation before clicking the button',
+      linkClicks.length === 0, JSON.stringify(linkClicks));
+    check('S14: modal visible right after save',
+      !doc.getElementById('modal-whatsapp').classList.contains('hidden'));
+    check('S14: modal title is the new red warning',
+      doc.getElementById('wa-modal-title').textContent === '⚠️ ההיעדרות נשמרה, אך נוצרה חריגה במכסה');
+    const details = doc.getElementById('wa-modal-details').textContent;
+    check('S14: details show date and 6/5 range',
+      details.includes('09:00–10:00') && details.includes('6/5'), details);
+    check('S14: instruction text shown',
+      doc.getElementById('wa-modal-instruction').textContent.includes('חובה לעדכן את עמוס'));
+    check('S14: close button hidden before first send',
+      doc.getElementById('wa-close').classList.contains('hidden'));
+
+    // אין הצגה מחדש בעקבות focus/visibilitychange
+    w.dispatchEvent(new w.Event('focus'));
+    doc.dispatchEvent(new w.Event('visibilitychange'));
+    await new Promise((r) => setTimeout(r, 50));
+    check('S14: focus/visibilitychange did not change modal state',
+      !doc.getElementById('modal-whatsapp').classList.contains('hidden'));
+
+    // לחיצה על הכפתור — רק עכשיו נפתח ווטסאפ
+    doc.getElementById('wa-send-btn').dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 40));
+    check('S14: clicking button opens wa.me/972502102284',
+      linkClicks.length === 1 && linkClicks[0].startsWith('https://wa.me/972502102284?text='), linkClicks.join('|'));
+    const decoded = decodeURIComponent((linkClicks[0] || '').split('text=')[1] || '');
     check('S14: message includes student name', decoded.includes('אביעד פלקסין'));
     check('S14: message includes 6/5 and exact range', decoded.includes('(6/5)') && decoded.includes('09:00–10:00'));
     check('S14: date used is the selected date', decoded.includes(today.split('-').reverse().join('/')) || decoded.includes('בדצמבר'));
-    check('S14: modal is NOT shown immediately (fallback only on return)',
-      doc.getElementById('modal-whatsapp').classList.contains('hidden'));
-    // מדמים חזרה לטאב — המודאל גיבוי אמור להופיע
-    w.dispatchEvent(new w.Event('focus'));
-    await new Promise((r) => setTimeout(r, 60));
-    check('S14: modal appears as fallback when returning to tab',
+    check('S14: button changes to "שלח שוב" after click',
+      doc.getElementById('wa-send-btn').textContent.includes('שלח שוב'));
+    check('S14: close button appears after click',
+      !doc.getElementById('wa-close').classList.contains('hidden'));
+    check('S14: modal stays open after click',
       !doc.getElementById('modal-whatsapp').classList.contains('hidden'));
-    check('S14: fallback modal has wa.me href',
-      doc.getElementById('wa-send-btn').getAttribute('href').startsWith('https://wa.me/972502102284?text='));
+
+    // לחיצה על הרקע לא סוגרת את המודאל
+    doc.getElementById('modal-whatsapp')
+      .dispatchEvent(new w.MouseEvent('pointerdown', { bubbles: true }));
+    check('S14: backdrop click does not close modal',
+      !doc.getElementById('modal-whatsapp').classList.contains('hidden'));
+    doc.getElementById('wa-close').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    check('S14: close button closes modal',
+      doc.getElementById('modal-whatsapp').classList.contains('hidden'));
     check('S14: no console exceptions', errors.length === 0, errors.join(' | '));
     dom.window.close();
   }
 
-/* ---------- תרחיש 15: עדכון 1 — שמירה ללא חריגה לא פותחת ווטסאפ ---------- */
+/* ---------- תרחיש 15: עדכון 1 (מתוקן) — שמירה ללא חריגה: אין מודאל ואין ווטסאפ ---------- */
   {
     const opens = [];
+    const linkClicks = [];
     const dbState = {
       rows: { shiur_students: STUDENTS, shiur_absences: [] },
       intervals: [{ iv_start: '09:00:00', iv_end: '10:00:00', others: 2 }], // 3/5
@@ -479,6 +515,7 @@ async function main() {
       dbState,
       openImpl: (url) => { opens.push({ type: 'open', url }); return null; },
     });
+    w.HTMLAnchorElement.prototype.click = function () { linkClicks.push(this.href); };
     doc.querySelector('.login-option[data-name="אביעד פלקסין"]')
       .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 120));
@@ -490,11 +527,12 @@ async function main() {
       .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
     await new Promise((r) => setTimeout(r, 250));
 
-    check('S15: no whatsapp window/navigation opened', opens.length === 0, JSON.stringify(opens));
-    check('S15: success toast shown instead',
-      doc.getElementById('toasts').textContent.includes('נשמרה'));
+    check('S15: no window.open at all', opens.length === 0, JSON.stringify(opens));
+    check('S15: no whatsapp navigation at all', linkClicks.length === 0, JSON.stringify(linkClicks));
     check('S15: whatsapp modal stays hidden',
       doc.getElementById('modal-whatsapp').classList.contains('hidden'));
+    check('S15: success toast shown instead',
+      doc.getElementById('toasts').textContent.includes('נשמרה'));
     check('S15: no console exceptions', errors.length === 0, errors.join(' | '));
     dom.window.close();
   }
