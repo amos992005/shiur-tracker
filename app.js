@@ -1,8 +1,9 @@
 /* ============================================================
-   Shiur Tracker v2 — מעקב נוכחות שיעור הישיבה
-   הפרדת הרשאות: ממשק תלמיד (פרטיות מלאה, ללא שמות אחרים)
-   וממשק מנהל (מערכת מלאה + מוקד חריגות).
-   סנכרון Supabase realtime + polling; ווטסאפ למנהל בעת חריגה.
+   Shiur Tracker v4 — מעקב נוכחות שיעור הישיבה
+   אבטחה בצד השרת: הקליינט אינו גבול אבטחה. כל הגישה לנתונים
+   עוברת אך ורק דרך פונקציות RPC ב-Supabase. הדפדפן לא מכיל
+   שום סוד/סיסמה/hash. הרשאת מנהל נקבעת בשרת לפי טוקן בלבד.
+   הפרדת ממשקים: תלמיד (פרטיות מלאה) / מנהל (מערכת מלאה).
    ============================================================ */
 'use strict';
 
@@ -25,10 +26,9 @@ const TRACKING_DAYS = [0, 1, 2, 3, 4]; // ראשון–חמישי (getDay)
 
 const ADMIN_NAME = 'עמוס עובדיה';
 const ADMIN_WHATSAPP_NUMBER = '972502102284';
-/* סיסמת המנהל אינה שמורה בקוד בפליינטקסט — נבדקת מול SHA-256 של מלח+סיסמה */
-const ADMIN_PW_SALT = 'shiur-tracker::admin::v1::';
-const ADMIN_PW_HASH = '03c521fecfd0e12336d259cd49e6f9fb97f0df406ecbb6930c96e95995214ae4';
 const SESSION_KEY = 'shiur_session_v1';
+const TOKEN_KEY = 'shiur_admin_token_v1';
+const POLL_MS = 20000; // סנכרון תקופתי (אין יותר Realtime)
 
 /* ---------- מצב אפליקציה ---------- */
 const state = {
@@ -41,10 +41,48 @@ const state = {
   intervalCache: new Map(),   // dateStr -> intervals[] (תלמיד, ללא שמות)
   editingId: null,
   selectedStudentId: null,
-  session: null,              // {studentId, name, isAdmin}
+  session: null,              // {studentId, name, isAdmin} — isAdmin לבחירת מסך בלבד!
   realtimeOn: false,
   loadError: false,
 };
+
+/* ---------- גישה ל-RPC בלבד ---------- */
+async function rpc(name, params) {
+  if (!db) throw new Error('אין חיבור למסד הנתונים');
+  const { data, error } = await db.rpc(name, params || {});
+  if (error) {
+    const msg = (error && (error.message || error.details || error.hint)) || 'שגיאת שרת';
+    const e = new Error(msg);
+    e.isPermission = /טוקן מנהל לא תקף|permission denied|JWT|not authorized/i.test(msg);
+    throw e;
+  }
+  return data;
+}
+
+function adminToken() {
+  try { return localStorage.getItem(TOKEN_KEY) || null; } catch (_) { return null; }
+}
+function setAdminToken(t) {
+  try {
+    if (t) localStorage.setItem(TOKEN_KEY, t);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch (_) { /* ignore */ }
+}
+
+/* טוקן לא תקף/פג תוקף — מנקים סשן ומחזירים למסך הזיהוי */
+function handleAdminAuthError(e) {
+  const msg = String((e && e.message) || '');
+  if (e && (e.isPermission || /טוקן מנהל לא תקף/.test(msg))) {
+    setAdminToken(null);
+    state.session = null;
+    clearSession();
+    applySession();
+    renderByRole();
+    toast('פג תוקף ההתחברות למנהל — יש להתחבר מחדש', 'error');
+    return true;
+  }
+  return false;
+}
 
 /* ---------- עזרים כלליים ---------- */
 const $ = (sel) => document.querySelector(sel);
@@ -226,69 +264,6 @@ function sortHe(arr, key) {
     String(a[key] ?? '').localeCompare(String(b[key] ?? ''), 'he'));
 }
 
-/* ---------- קריפטוגרפיה (אימות מנהל) ---------- */
-async function sha256Hex(s) {
-  if (window.crypto && crypto.subtle && typeof TextEncoder !== 'undefined') {
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  return sha256HexFallback(s);
-}
-
-/* מימוש SHA-256 עצמאי לגיבוי (דפדפנים/הקשרים ללא Web Crypto) */
-function sha256HexFallback(s) {
-  function rr(x, n) { return (x >>> n) | (x << (32 - n)); }
-  const K = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  ];
-  const bytes = unescape(encodeURIComponent(s));
-  const bitLen = bytes.length * 8;
-  const data = [];
-  for (let i = 0; i < bytes.length; i++) data.push(bytes.charCodeAt(i));
-  data.push(0x80);
-  while (data.length % 64 !== 56) data.push(0);
-  const hi = Math.floor(bitLen / 0x100000000);
-  const lo = bitLen >>> 0;
-  data.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255);
-  data.push((lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
-  let H0 = 0x6a09e667, H1 = 0xbb67ae85, H2 = 0x3c6ef372, H3 = 0xa54ff53a;
-  let H4 = 0x510e527f, H5 = 0x9b05688c, H6 = 0x1f83d9ab, H7 = 0x5be0cd19;
-  for (let off = 0; off < data.length; off += 64) {
-    const w = new Array(64);
-    for (let i = 0; i < 16; i++) {
-      w[i] = (data[off + i * 4] << 24) | (data[off + i * 4 + 1] << 16) |
-        (data[off + i * 4 + 2] << 8) | data[off + i * 4 + 3];
-    }
-    for (let i = 16; i < 64; i++) {
-      const s0 = rr(w[i - 15], 7) ^ rr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rr(w[i - 2], 17) ^ rr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
-    }
-    let a = H0, b = H1, c = H2, d = H3, e = H4, f = H5, g = H6, h = H7;
-    for (let i = 0; i < 64; i++) {
-      const S1 = rr(e, 6) ^ rr(e, 11) ^ rr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (h + S1 + ch + K[i] + w[i]) | 0;
-      const S0 = rr(a, 2) ^ rr(a, 13) ^ rr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) | 0;
-      h = g; g = f; f = e; e = (d + t1) | 0;
-      d = c; c = b; b = a; a = (t1 + t2) | 0;
-    }
-    H0 = (H0 + a) | 0; H1 = (H1 + b) | 0; H2 = (H2 + c) | 0; H3 = (H3 + d) | 0;
-    H4 = (H4 + e) | 0; H5 = (H5 + f) | 0; H6 = (H6 + g) | 0; H7 = (H7 + h) | 0;
-  }
-  return [H0, H1, H2, H3, H4, H5, H6, H7]
-    .map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
-}
-
 /* ---------- ווטסאפ ---------- */
 function waLink(text) {
   return `https://wa.me/${ADMIN_WHATSAPP_NUMBER}?text=${encodeURIComponent(text)}`;
@@ -433,6 +408,8 @@ function loadSession() {
   } catch (_) { /* ignore */ }
   return null;
 }
+/* דגל isAdmin ב-localStorage הוא לבחירת תצוגה בלבד — לעולם לא הרשאה.
+   כל נתון מנהל מגיע מהשרת רק עם טוקן תקף. */
 function clearSession() { localStorage.removeItem(SESSION_KEY); }
 
 function setSession(s) {
@@ -443,6 +420,9 @@ function setSession(s) {
 }
 
 function logout() {
+  const token = adminToken();
+  if (token) rpc('shiur_admin_logout', { p_token: token }).catch(() => {});
+  setAdminToken(null);
   state.session = null;
   state.editingId = null;
   state.myAbsences = [];
@@ -512,7 +492,8 @@ function renderLoginList() {
 }
 
 function onLoginPick(name, id) {
-  if (name === ADMIN_NAME) {
+  const st = state.students.find((x) => x.id === id);
+  if ((st && st.is_admin) || name === ADMIN_NAME) {
     $('#login-pick-panel').classList.add('hidden');
     $('#admin-login-panel').classList.remove('hidden');
     const input = $('#admin-password-input');
@@ -527,13 +508,31 @@ function onLoginPick(name, id) {
 async function onAdminLoginSubmit(e) {
   e.preventDefault();
   const pw = $('#admin-password-input').value;
-  let h = '';
-  try { h = await sha256Hex(ADMIN_PW_SALT + pw); } catch (err) { console.error('hash failed', err); }
-  if (h === ADMIN_PW_HASH) {
-    const amos = state.students.find((s) => s.name === ADMIN_NAME);
-    setSession({ studentId: amos ? amos.id : null, name: ADMIN_NAME, isAdmin: true });
+  const errEl = $('#admin-login-error');
+  errEl.classList.add('hidden');
+  let res;
+  try {
+    res = await rpc('shiur_admin_login', { p_password: pw });
+  } catch (err) {
+    errEl.textContent = '❌ שגיאת חיבור לשרת, נסה שוב';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  if (res && res.ok && res.token) {
+    setAdminToken(res.token);
+    const amos = state.students.find((s) => s.is_admin) ||
+      state.students.find((s) => s.name === ADMIN_NAME);
+    setSession({
+      studentId: amos ? amos.id : null,
+      name: amos ? amos.name : ADMIN_NAME,
+      isAdmin: true,
+    });
+    errEl.classList.add('hidden');
   } else {
-    $('#admin-login-error').classList.remove('hidden');
+    errEl.textContent = (res && res.error === 'locked')
+      ? '⏳ ' + (res.message || 'יותר מדי ניסיונות. נסה מאוחר יותר')
+      : '❌ ' + ((res && res.message) || 'סיסמה שגויה, נסה שוב');
+    errEl.classList.remove('hidden');
     const panel = $('#admin-login-panel').querySelector('.rounded-xl');
     panel.classList.remove('animate-shake');
     void panel.offsetWidth; // restart animation
@@ -558,6 +557,14 @@ function restoreSession() {
     return;
   }
   if (s.isAdmin) {
+    if (!adminToken()) {
+      // אין טוקן תקף — הדגל ב-localStorage אינו הרשאה
+      clearSession();
+      state.session = null;
+      applySession();
+      ensureVisibleScreen();
+      return;
+    }
     state.session = s;
     applySession();
     refreshData();
@@ -580,50 +587,66 @@ function restoreSession() {
 }
 
 /* ============================================================
-   טעינת נתונים
+   טעינת נתונים — אך ורק דרך RPC. אין .from() ואין גישה ישירה לטבלאות.
    ============================================================ */
 async function fetchStudents() {
-  const { data, error } = await db.from('shiur_students').select('*');
-  if (error) throw error;
+  const data = await rpc('shiur_list_students');
   state.students = sortHe(data || [], 'name');
   state.studentById = new Map(state.students.map((s) => [s.id, s]));
 }
 
+function mapAbsenceRow(r) {
+  return {
+    id: r.id,
+    student_id: r.student_id,
+    absence_date: r.absence_date,
+    start_time: r.start_time,
+    end_time: r.end_time,
+    reason: r.reason,
+    created_at: r.created_at || null,
+    updated_at: r.updated_at || null,
+    created_by: r.created_by || null,
+  };
+}
+
+/* מנהל: כל ההיעדרויות בטווח תאריכים (כולל שמות) — רק עם טוקן תקף */
+async function fetchAbsencesRange(fromDate, toDate) {
+  const rows = await rpc('shiur_admin_list_absences', {
+    p_token: adminToken(),
+    p_from: fromDate,
+    p_to: toDate,
+  });
+  return (rows || []).map(mapAbsenceRow);
+}
+
 async function fetchAbsences(dateStr) {
-  const { data, error } = await db.from('shiur_absences')
-    .select('*').eq('absence_date', dateStr).order('start_time');
-  if (error) throw error;
-  state.dayAbsences.set(dateStr, data || []);
-  return data || [];
+  const rows = await fetchAbsencesRange(dateStr, dateStr);
+  state.dayAbsences.set(dateStr, rows);
+  return rows;
 }
 
 async function fetchFutureAbsences() {
-  const { data, error } = await db.from('shiur_absences')
-    .select('*').gte('absence_date', todayStr())
-    .order('absence_date').order('start_time');
-  if (error) throw error;
-  state.futureAbsences = data || [];
+  state.futureAbsences = await fetchAbsencesRange(todayStr(), addDaysStr(todayStr(), 365));
 }
 
+/* תלמיד: רק ההיעדרויות של עצמו */
 async function fetchMyAbsences() {
-  const { data, error } = await db.from('shiur_absences')
-    .select('*').eq('student_id', state.session.studentId)
-    .order('absence_date').order('start_time');
-  if (error) throw error;
-  state.myAbsences = data || [];
+  const rows = await rpc('shiur_student_absences', {
+    p_student_id: state.session.studentId,
+  });
+  state.myAbsences = (rows || []).map(mapAbsenceRow);
 }
 
-/* RPC: מרווחי מכסה ללא שמות (פרטיות תלמידים) */
+/* RPC ציבורי: מרווחי מכסה ללא שמות (פרטיות תלמידים) */
 async function getIntervals(dateStr) {
   if (!state.session || state.session.isAdmin) return [];
   if (state.intervalCache.has(dateStr)) return state.intervalCache.get(dateStr);
-  const { data, error } = await db.rpc('shiur_quota_intervals', {
+  const data = await rpc('shiur_quota_intervals', {
     p_date: dateStr,
     p_start: '08:30:00',
     p_end: '18:00:00',
     p_student: state.session.studentId,
   });
-  if (error) throw error;
   const rows = data || [];
   state.intervalCache.set(dateStr, rows);
   return rows;
@@ -640,6 +663,7 @@ async function refreshData() {
       await fetchStudents();
       state.loadError = false;
     } else if (state.session.isAdmin) {
+      if (!adminToken()) throw new Error('טוקן מנהל לא תקף');
       await fetchStudents();
       const dates = new Set([todayStr(), state.selectedDate, $('#absence-date').value].filter(Boolean));
       await Promise.all([...dates].map(fetchAbsences));
@@ -654,7 +678,7 @@ async function refreshData() {
     }
   } catch (e) {
     console.error(e);
-    state.loadError = true;
+    if (!handleAdminAuthError(e)) state.loadError = true;
   }
   renderByRole();
 }
@@ -666,23 +690,16 @@ function scheduleRefresh(delay = 250) {
 }
 
 /* ============================================================
-   Realtime + polling
+   סנכרון: Realtime הוסר (הטבלאות סגורות ל-anon) — polling כל 20 שניות
+   + רענון בחזרה לטאב (focus/visibilitychange).
    ============================================================ */
 function initRealtime() {
-  db.channel('shiur-tracker-live')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'shiur_students' }, () => scheduleRefresh())
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'shiur_absences' }, () => scheduleRefresh())
-    .subscribe((status) => {
-      if (status === 'SUBSCRIBED') state.realtimeOn = true;
-      else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-        state.realtimeOn = false;
-      }
-      renderConnStatus();
-    });
-  setInterval(refreshData, 30000); // גיבוי: סנכרון תקופתי
+  renderConnStatus();
+  setInterval(refreshData, POLL_MS);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) refreshData();
   });
+  window.addEventListener('focus', () => refreshData());
 }
 
 /* ============================================================
@@ -719,12 +736,12 @@ function renderConnStatus() {
   if (state.loadError) {
     dot.className = 'w-2 h-2 rounded-full bg-rose-400';
     txt.textContent = 'בעיית חיבור';
-  } else if (state.realtimeOn) {
+  } else if (state.session) {
     dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
-    txt.textContent = 'סנכרון בזמן אמת';
+    txt.textContent = 'מסונכרן (סריקה כל 20 שניות)';
   } else {
-    dot.className = 'w-2 h-2 rounded-full bg-amber-400';
-    txt.textContent = 'מתחבר…';
+    dot.className = 'w-2 h-2 rounded-full bg-emerald-400';
+    txt.textContent = 'מחובר';
   }
 }
 
@@ -1201,24 +1218,24 @@ function askConfirmQuota(issues, payload, studentName) {
 async function saveAbsence(payload) {
   try {
     const isEdit = !!state.editingId;
-    // created_at לעולם לא נשלח — הוא נקבע בשרת בלבד (DEFAULT now()).
-    // בעריכה לא נוגעים ב-created_at/created_by; הטריגר בשרת מעדכן updated_at.
-    const row = {
-      student_id: payload.studentId,
-      absence_date: payload.dateStr,
-      start_time: minToHHMM(payload.startMin),
-      end_time: minToHHMM(payload.endMin),
-      reason: payload.reason || null,
+    const params = {
+      p_student_id: payload.studentId,
+      p_date: payload.dateStr,
+      p_start: minToHHMM(payload.startMin) + ':00',
+      p_end: minToHHMM(payload.endMin) + ':00',
+      p_reason: payload.reason || null,
     };
-    let error;
     if (isEdit) {
-      ({ error } = await db.from('shiur_absences').update(row).eq('id', state.editingId));
+      // created_at/created_by אינם נשלחים — השרת לא דורס אותם בעדכון.
+      await rpc('shiur_admin_update_absence', {
+        p_token: adminToken(), p_id: state.editingId, ...params,
+      });
     } else {
-      row.created_by = payload.createdBy || (state.session && state.session.isAdmin ? 'admin' : 'student');
-      ({ error } = await db.from('shiur_absences').insert(row));
+      await rpc('shiur_admin_create_absence', {
+        p_token: adminToken(), ...params,
+      });
     }
-    if (error) throw error;
-    toast(state.editingId ? 'ההיעדרות עודכנה בהצלחה' : 'ההיעדרות נשמרה בהצלחה', 'success');
+    toast(isEdit ? 'ההיעדרות עודכנה בהצלחה' : 'ההיעדרות נשמרה בהצלחה', 'success');
     const wasEditing = state.editingId;
     resetForm();
     await refreshData();
@@ -1228,7 +1245,7 @@ async function saveAbsence(payload) {
     }
   } catch (e) {
     console.error(e);
-    toast('השמירה נכשלה: ' + e.message, 'error');
+    if (!handleAdminAuthError(e)) toast('השמירה נכשלה: ' + e.message, 'error');
   }
 }
 
@@ -1311,12 +1328,11 @@ function onDeleteAbsence(id) {
     okText: 'מחק',
     onOk: async () => {
       try {
-        const { error } = await db.from('shiur_absences').delete().eq('id', id);
-        if (error) throw error;
+        await rpc('shiur_admin_delete_absence', { p_token: adminToken(), p_id: id });
         toast('ההיעדרות נמחקה', 'success');
         await refreshData();
       } catch (e) {
-        toast('המחיקה נכשלה: ' + e.message, 'error');
+        if (!handleAdminAuthError(e)) toast('המחיקה נכשלה: ' + e.message, 'error');
       }
     },
   });
@@ -1429,23 +1445,21 @@ async function onSubmitStudentAbsence(e) {
     if (overlap) toast('הערה: קיימת כבר היעדרות חופפת לך ביום זה', 'info');
   }
   const isEdit = !!state.editingId;
-  // created_at מגיע מהשרת בלבד. ביצירה שולחים created_by; בעריכה לא נוגעים בו.
-  const row = {
-    student_id: state.session.studentId,
-    absence_date: payload.dateStr,
-    start_time: minToHHMM(payload.startMin),
-    end_time: minToHHMM(payload.endMin),
-    reason: payload.reason || null,
+  const params = {
+    p_student_id: state.session.studentId,
+    p_date: payload.dateStr,
+    p_start: minToHHMM(payload.startMin) + ':00',
+    p_end: minToHHMM(payload.endMin) + ':00',
+    p_reason: payload.reason || null,
   };
-  if (!isEdit) row.created_by = 'student';
   try {
-    let err;
     if (isEdit) {
-      ({ error: err } = await db.from('shiur_absences').update(row).eq('id', state.editingId));
+      await rpc('shiur_student_update_absence', {
+        ...params, p_id: state.editingId,
+      });
     } else {
-      ({ error: err } = await db.from('shiur_absences').insert(row));
+      await rpc('shiur_student_create_absence', params);
     }
-    if (err) throw err;
   } catch (e2) {
     toast('השמירה נכשלה: ' + e2.message, 'error');
     return;
@@ -1536,12 +1550,11 @@ function onDeleteMyAbsence(id) {
     okText: 'מחק',
     onOk: async () => {
       try {
-        const { error } = await db.from('shiur_absences').delete().eq('id', id);
-        if (error) throw error;
+        await rpc('shiur_admin_delete_absence', { p_token: adminToken(), p_id: id });
         toast('ההיעדרות נמחקה', 'success');
         await refreshData();
       } catch (e) {
-        toast('המחיקה נכשלה: ' + e.message, 'error');
+        if (!handleAdminAuthError(e)) toast('המחיקה נכשלה: ' + e.message, 'error');
       }
     },
   });
@@ -1645,14 +1658,13 @@ async function addStudent(nameRaw) {
     return false;
   }
   try {
-    const { error } = await db.from('shiur_students').insert({ name });
-    if (error) throw error;
+    await rpc('shiur_admin_add_student', { p_token: adminToken(), p_name: name });
     toast('התלמיד נוסף בהצלחה', 'success');
     $('#new-student-name').value = '';
     await refreshData();
     return true;
   } catch (e) {
-    toast('ההוספה נכשלה: ' + e.message, 'error');
+    if (!handleAdminAuthError(e)) toast('ההוספה נכשלה: ' + e.message, 'error');
     return false;
   }
 }
@@ -1680,13 +1692,14 @@ function startStudentEdit(id, btn) {
       return;
     }
     try {
-      const { error } = await db.from('shiur_students').update({ name: newName }).eq('id', id);
-      if (error) throw error;
+      await rpc('shiur_admin_rename_student', {
+        p_token: adminToken(), p_id: id, p_name: newName,
+      });
       toast('השם עודכן בהצלחה', 'success');
       if (state.selectedStudentId === id) $('#student-search').value = newName;
       await refreshData();
     } catch (e) {
-      toast('העדכון נכשל: ' + e.message, 'error');
+      if (!handleAdminAuthError(e)) toast('העדכון נכשל: ' + e.message, 'error');
     }
   });
   row.querySelector('[data-cancel-edit]').addEventListener('click', renderStudentsList);
@@ -1702,12 +1715,11 @@ function onDeleteStudent(id) {
     okText: 'מחק תלמיד',
     onOk: async () => {
       try {
-        const { error } = await db.from('shiur_students').delete().eq('id', id);
-        if (error) throw error;
+        await rpc('shiur_admin_delete_student', { p_token: adminToken(), p_id: id });
         toast('התלמיד נמחק', 'success');
         await refreshData();
       } catch (e) {
-        toast('המחיקה נכשלה: ' + e.message, 'error');
+        if (!handleAdminAuthError(e)) toast('המחיקה נכשלה: ' + e.message, 'error');
       }
     },
   });

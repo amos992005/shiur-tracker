@@ -18,10 +18,12 @@ const SESSION_KEY = 'shiur_session_v1';
 
 const SCREENS = ['screen-login', 'screen-student', 'screen-admin'];
 const STUDENTS = [
-  { id: 'u-amos', name: 'עמוס עובדיה' },
-  { id: 'u-1', name: 'אביעד פלקסין' },
-  { id: 'u-2', name: 'דניאל שווימר' },
+  { id: 'u-amos', name: 'עמוס עובדיה', is_admin: true },
+  { id: 'u-1', name: 'אביעד פלקסין', is_admin: false },
+  { id: 'u-2', name: 'דניאל שווימר', is_admin: false },
 ];
+const ADMIN_TEST_PASSWORD = 'test-admin-pw-123';
+const ADMIN_TEST_TOKEN = 'test-token';
 
 let failures = 0;
 function check(label, cond, extra = '') {
@@ -33,7 +35,7 @@ function visibleScreens(doc) {
   return SCREENS.filter((id) => !doc.getElementById(id).classList.contains('hidden'));
 }
 
-/* ---------- Supabase מדומה (chainable, thenable) ---------- */
+/* ---------- Supabase מדומה: RPC בלבד עם אכיפת הרשאות ---------- */
 function makeStubSupabase({ students, failStudents = false, dbState }) {
   const st = dbState || {
     rows: { shiur_students: students, shiur_absences: [] },
@@ -41,45 +43,169 @@ function makeStubSupabase({ students, failStudents = false, dbState }) {
     inserts: [], updates: [], deletes: [],
     createdSeq: 0,
   };
+  if (st.adminPassword === undefined) st.adminPassword = ADMIN_TEST_PASSWORD;
+  if (st.adminToken === undefined) st.adminToken = null;
+  st.rows.shiur_students = st.rows.shiur_students || students;
+  st.rows.shiur_absences = st.rows.shiur_absences || [];
+  st.inserts = st.inserts || [];
+  st.updates = st.updates || [];
+  st.deletes = st.deletes || [];
+  st.createParams = st.createParams || [];
+
   const ok = (data) => Promise.resolve({ data, error: null });
-  function builder(table) {
-    const b = {};
-    for (const m of ['select', 'eq', 'order', 'gte', 'lte']) b[m] = () => b;
-    b.insert = (row) => {
-      st.inserts.push(row);
-      const stored = {
-        ...row,
-        id: 'new-' + (++st.createdSeq),
-        created_at: st.createdNow || '2026-12-02T10:00:00.000Z',
-        updated_at: null,
-      };
-      st.rows.shiur_absences.push(stored);
-      return ok([stored]);
-    };
-    b.update = (row) => { st.updates.push(row); return b; };
-    b.delete = () => { st.deletes.push(true); return b; };
-    b.then = (res, rej) =>
-      (failStudents && table === 'shiur_students'
-        ? Promise.resolve({ data: null, error: { message: 'network down (simulated)' } })
-        : ok(st.rows[table] || [])
-      ).then(res, rej);
-    return b;
+  const fail = (message) => Promise.resolve({ data: null, error: { message } });
+  const hasValidAdmin = (p) => p && p.p_token && st.adminToken && p.p_token === st.adminToken;
+  const byId = (id) => st.rows.shiur_absences.find((a) => a.id === id);
+
+  async function rpc(name, p = {}) {
+    if (failStudents && (name === 'shiur_list_students')) {
+      return { data: null, error: { message: 'network down (simulated)' } };
+    }
+    switch (name) {
+      case 'shiur_list_students':
+        return ok(st.rows.shiur_students.map((s) => ({
+          id: s.id, name: s.name, is_admin: !!s.is_admin,
+        })));
+      case 'shiur_admin_login': {
+        if (st.locked) return ok({ ok: false, error: 'locked', message: 'יותר מדי ניסיונות כושלים. נסה מאוחר יותר' });
+        if (p.p_password === st.adminPassword) {
+          st.adminToken = 'tok-' + Math.random().toString(36).slice(2);
+          return ok({ ok: true, token: st.adminToken });
+        }
+        return ok({ ok: false, error: 'bad_password', message: 'סיסמה שגויה' });
+      }
+      case 'shiur_admin_logout':
+        st.adminToken = null;
+        return ok(null);
+      case 'shiur_admin_list_absences': {
+        if (!hasValidAdmin(p)) return fail('טוקן מנהל לא תקף');
+        const inRange = st.rows.shiur_absences.filter(
+          (a) => a.absence_date >= p.p_from && a.absence_date <= p.p_to);
+        return ok(inRange.map((a) => ({
+          ...a,
+          student_name: (st.rows.shiur_students.find((s) => s.id === a.student_id) || {}).name || 'תלמיד',
+        })));
+      }
+      case 'shiur_admin_create_absence': {
+        if (!hasValidAdmin(p)) return fail('טוקן מנהל לא תקף');
+        if (st.rejectNext) { st.rejectNext = false; return fail('ולידציית שרת: נדחה'); }
+        st.createParams.push({ ...p });
+        const stored = {
+          id: 'new-' + (++st.createdSeq), student_id: p.p_student_id,
+          absence_date: p.p_date, start_time: p.p_start, end_time: p.p_end,
+          reason: p.p_reason, created_by: 'admin',
+          created_at: st.createdNow || '2026-12-02T10:00:00.000Z', updated_at: null,
+        };
+        st.inserts.push(stored);
+        st.rows.shiur_absences.push(stored);
+        return ok(stored.id);
+      }
+      case 'shiur_admin_update_absence': {
+        if (!hasValidAdmin(p)) return fail('טוקן מנהל לא תקף');
+        const a = byId(p.p_id);
+        if (!a) return fail('היעדרות לא נמצאה');
+        st.updates.push({ ...p });
+        Object.assign(a, {
+          student_id: p.p_student_id, absence_date: p.p_date,
+          start_time: p.p_start, end_time: p.p_end, reason: p.p_reason,
+          updated_at: '2026-12-02T11:00:00.000Z',
+        });
+        return ok(null);
+      }
+      case 'shiur_admin_delete_absence': {
+        if (!hasValidAdmin(p)) return fail('טוקן מנהל לא תקף');
+        const i = st.rows.shiur_absences.findIndex((a) => a.id === p.p_id);
+        if (i < 0) return fail('היעדרות לא נמצאה');
+        st.deletes.push(p.p_id);
+        st.rows.shiur_absences.splice(i, 1);
+        return ok(null);
+      }
+      case 'shiur_admin_add_student': {
+        if (!hasValidAdmin(p)) return fail('טוקן מנהל לא תקף');
+        const name = String(p.p_name || '').trim();
+        if (!name) return fail('שם תלמיד לא תקין');
+        if (st.rows.shiur_students.some((s) => s.name === name)) return fail('תלמיד בשם זה כבר קיים');
+        const s = { id: 'stu-' + (++st.createdSeq), name, is_admin: false };
+        st.rows.shiur_students.push(s);
+        return ok(s.id);
+      }
+      case 'shiur_admin_rename_student': {
+        if (!hasValidAdmin(p)) return fail('טוקן מנהל לא תקף');
+        const s = st.rows.shiur_students.find((x) => x.id === p.p_id);
+        if (!s) return fail('תלמיד לא נמצא');
+        s.name = p.p_name;
+        return ok(null);
+      }
+      case 'shiur_admin_delete_student': {
+        if (!hasValidAdmin(p)) return fail('טוקן מנהל לא תקף');
+        const s = st.rows.shiur_students.find((x) => x.id === p.p_id);
+        if (!s) return fail('תלמיד לא נמצא');
+        if (s.is_admin) return fail('לא ניתן למחוק תלמיד מנהל');
+        st.rows.shiur_students = st.rows.shiur_students.filter((x) => x.id !== p.p_id);
+        st.rows.shiur_absences = st.rows.shiur_absences.filter((a) => a.student_id !== p.p_id);
+        return ok(null);
+      }
+      case 'shiur_student_absences': {
+        const stu = st.rows.shiur_students.find((x) => x.id === p.p_student_id);
+        if (!stu) return fail('תלמיד לא נמצא');
+        if (stu.is_admin) return fail('תלמיד מנהל פועל רק דרך ממשק המנהל');
+        return ok(st.rows.shiur_absences
+          .filter((a) => a.student_id === p.p_student_id)
+          .map((a) => ({ ...a })));
+      }
+      case 'shiur_student_create_absence': {
+        const stu = st.rows.shiur_students.find((x) => x.id === p.p_student_id);
+        if (!stu) return fail('תלמיד לא נמצא');
+        if (stu.is_admin) return fail('תלמיד מנהל פועל רק דרך ממשק המנהל');
+        if (st.rejectNext) { st.rejectNext = false; return fail('ולידציית שרת: נדחה'); }
+        st.createParams.push({ ...p });
+        const stored = {
+          id: 'new-' + (++st.createdSeq), student_id: p.p_student_id,
+          absence_date: p.p_date, start_time: p.p_start, end_time: p.p_end,
+          reason: p.p_reason, created_by: 'student',
+          created_at: st.createdNow || '2026-12-02T10:00:00.000Z', updated_at: null,
+        };
+        st.inserts.push(stored);
+        st.rows.shiur_absences.push(stored);
+        return ok(stored.id);
+      }
+      case 'shiur_student_update_absence': {
+        const a = byId(p.p_id);
+        if (!a || a.student_id !== p.p_student_id) return fail('ההיעדרות לא נמצאה או שאינה שלך');
+        st.updates.push({ ...p });
+        Object.assign(a, {
+          absence_date: p.p_date, start_time: p.p_start,
+          end_time: p.p_end, reason: p.p_reason,
+          updated_at: '2026-12-02T11:00:00.000Z',
+        });
+        return ok(null);
+      }
+      case 'shiur_student_delete_absence': {
+        const a = byId(p.p_id);
+        if (!a || a.student_id !== p.p_student_id) return fail('ההיעדרות לא נמצאה או שאינה שלך');
+        st.deletes.push(p.p_id);
+        st.rows.shiur_absences = st.rows.shiur_absences.filter((x) => x.id !== p.p_id);
+        return ok(null);
+      }
+      case 'shiur_quota_intervals':
+        return ok(st.intervals || []);
+      default:
+        return fail('פונקציה לא מוכרת: ' + name);
+    }
   }
+
   return {
-    from: (t) => builder(t),
-    rpc: () => Promise.resolve({ data: st.intervals || [], error: null }),
+    rpc: (name, params) => rpc(name, params),
+    from: () => ({ select: () => Promise.resolve({ data: null, error: { message: 'direct table access blocked' } }) }),
     channel: () => {
-      const c = {
-        on() { return c; },
-        subscribe(cb) { if (cb) setTimeout(() => cb('SUBSCRIBED'), 0); return c; },
-      };
+      const c = { on() { return c; }, subscribe() { return c; } };
       return c;
     },
   };
 }
 
 /* ---------- הרצת תרחיש ---------- */
-async function boot({ students = STUDENTS, failStudents = false, session = null, rawSession, noSupabase = false, noCryptoSubtle = false, dbState, openImpl } = {}) {
+async function boot({ students = STUDENTS, failStudents = false, session = null, rawSession, noSupabase = false, noCryptoSubtle = false, dbState, openImpl, adminSession = false } = {}) {
   const uncaught = [];   // חריגות בלתי-נתפסות (מה שבאמת חוזרים עליו)
   const consoleErrs = []; // לוגי console.error מכוונים (כולל שגיאות שטופלו)
   const vc = new VirtualConsole();
@@ -104,6 +230,11 @@ async function boot({ students = STUDENTS, failStudents = false, session = null,
   if (!noSupabase) w.supabase = { createClient: () => makeStubSupabase({ students, failStudents, dbState }) };
   if (rawSession !== undefined) w.localStorage.setItem(SESSION_KEY, rawSession);
   if (session) w.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  if (adminSession) {
+    const st = dbState || {};
+    st.adminToken = ADMIN_TEST_TOKEN;
+    w.localStorage.setItem('shiur_admin_token_v1', ADMIN_TEST_TOKEN);
+  }
 
   // eval משולב: config + app באותו סקופ (consts של config זמינים ל-app)
   w.eval(configJs + '\n;\n' + appJs);
@@ -180,7 +311,7 @@ async function main() {
       !doc.getElementById('admin-login-error').classList.contains('hidden'));
     check('S3: wrong password → not entered as admin', visibleScreens(doc).join(',') === 'screen-login');
 
-    doc.getElementById('admin-password-input').value = '215589';
+    doc.getElementById('admin-password-input').value = ADMIN_TEST_PASSWORD;
     doc.getElementById('admin-login-form')
       .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
     await new Promise((r) => setTimeout(r, 150));
@@ -271,18 +402,20 @@ async function main() {
     dom.window.close();
   }
 
-  /* ---------- תרחיש 10: אין crypto.subtle → כניסת מנהל עובדת עם SHA-256 גיבוי ---------- */
+  /* ---------- תרחיש 10: אין שום סוד/hash/קריפטו בקוד הקליינט ---------- */
   {
-    const { dom, w, doc, errors } = await boot({ noCryptoSubtle: true });
-    doc.querySelector('.login-option[data-name="עמוס עובדיה"]')
-      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
-    await new Promise((r) => setTimeout(r, 60));
-    doc.getElementById('admin-password-input').value = '215589';
-    doc.getElementById('admin-login-form')
-      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
-    await new Promise((r) => setTimeout(r, 150));
+    check('S10: app.js contains no password hash or salt',
+      !appJs.includes('ADMIN_PW_HASH') && !appJs.includes('ADMIN_PW_SALT') &&
+      !appJs.includes('03c521fecfd0e12336d259cd49e6f9fb97f0df406ecbb6930c96e95995214ae4') &&
+      !appJs.includes('sha256Hex'));
+    check('S10: app.js has no direct table access (.from)',
+      !/\.from\(['"]shiur_/.test(appJs));
+    check('S10: app.js uses RPC only', appJs.includes("rpc('shiur_admin_login'") &&
+      appJs.includes("rpc('shiur_list_students'") && appJs.includes("rpc('shiur_student_absences'"));
+    check('S10: app.js has no realtime channel', !appJs.includes('postgres_changes'));
+    const { dom, doc, errors } = await boot({ noCryptoSubtle: true });
     const vis = visibleScreens(doc);
-    check('S10: fallback SHA-256 → admin login works', vis.length === 1 && vis[0] === 'screen-admin', vis.join(','));
+    check('S10: no crypto.subtle → login screen still works', vis.length === 1 && vis[0] === 'screen-login', vis.join(','));
     check('S10: no console exceptions', errors.length === 0, errors.join(' | '));
     dom.window.close();
   }
@@ -321,7 +454,7 @@ async function main() {
     doc.querySelector('.login-option[data-name="עמוס עובדיה"]')
       .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 50));
-    doc.getElementById('admin-password-input').value = '215589';
+    doc.getElementById('admin-password-input').value = ADMIN_TEST_PASSWORD;
     doc.getElementById('admin-login-form')
       .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
     await new Promise((r) => setTimeout(r, 150));
@@ -363,7 +496,7 @@ async function main() {
     doc.querySelector('.login-option[data-name="עמוס עובדיה"]')
       .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 50));
-    doc.getElementById('admin-password-input').value = '215589';
+    doc.getElementById('admin-password-input').value = ADMIN_TEST_PASSWORD;
     doc.getElementById('admin-login-form')
       .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
     await new Promise((r) => setTimeout(r, 150));
@@ -383,8 +516,10 @@ async function main() {
     await new Promise((r) => setTimeout(r, 150));
 
     const ins = dbState.inserts[dbState.inserts.length - 1];
-    check('S13: admin insert includes created_by=admin', !!ins && ins.created_by === 'admin', JSON.stringify(ins));
-    check('S13: admin insert does NOT include created_at', !!ins && !('created_at' in ins));
+    const createParams = dbState.createParams[dbState.createParams.length - 1];
+    check('S13: admin create RPC sets created_by on server', !!ins && ins.created_by === 'admin', JSON.stringify(ins));
+    check('S13: client create params do NOT include created_at', !!createParams && !('created_at' in createParams), JSON.stringify(createParams));
+    check('S13: client create params do NOT include created_by', !!createParams && !('created_by' in createParams));
 
     // עריכה: created_at ו-created_by לא נשלחים ב-update
     // מכניסים היעדרות קיימת לטבלה המדומה ומרעננים את ציר הזמן/רשימת היום
@@ -534,6 +669,59 @@ async function main() {
     check('S15: success toast shown instead',
       doc.getElementById('toasts').textContent.includes('נשמרה'));
     check('S15: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+/* ---------- תרחיש 16: אבטחה — דריסת פונקציות בצד לקוח לא מעניקה נתוני מנהל ---------- */
+  {
+    const dbState = {
+      rows: { shiur_students: STUDENTS, shiur_absences: [{
+        id: 'secret-1', student_id: 'u-1', absence_date: new Date().toISOString().slice(0, 10),
+        start_time: '09:00:00', end_time: '10:00:00', reason: 'סודי',
+        created_at: '2026-12-02T08:00:00Z', updated_at: null, created_by: 'student',
+      }] },
+      intervals: [], inserts: [], updates: [], deletes: [], createdSeq: 0,
+      adminToken: null,
+    };
+    // תוקף מזייף סשן מנהל ב-localStorage (isAdmin=true) בלי טוקן שרת
+    const { dom, w, doc, errors } = await boot({
+      dbState,
+      session: { studentId: 'u-amos', name: 'עמוס עובדיה', isAdmin: true },
+    });
+    const vis = visibleScreens(doc);
+    check('S16: forged admin session has no server token',
+      w.localStorage.getItem('shiur_admin_token_v1') === null);
+    check('S16: forged session does not expose admin data',
+      !doc.getElementById('day-list').textContent.includes('סודי'));
+    check('S16: dashboard does not show secret reason',
+      !doc.getElementById('missing-now').textContent.includes('סודי'));
+    check('S16: login screen restored after missing token',
+      visibleScreens(doc).join(',') === 'screen-login', vis.join(','));
+    check('S16: forged session cleared from localStorage',
+      w.localStorage.getItem(SESSION_KEY) === null);
+    check('S16: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+/* ---------- תרחיש 17: נעילת התחברות זמנית מוצגת למשתמש ---------- */
+  {
+    const dbState = {
+      rows: { shiur_students: STUDENTS, shiur_absences: [] },
+      intervals: [], inserts: [], updates: [], deletes: [], createdSeq: 0,
+      locked: true,
+    };
+    const { dom, w, doc, errors } = await boot({ dbState });
+    doc.querySelector('.login-option[data-name="עמוס עובדיה"]')
+      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    doc.getElementById('admin-password-input').value = ADMIN_TEST_PASSWORD;
+    doc.getElementById('admin-login-form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 120));
+    const err = doc.getElementById('admin-login-error').textContent;
+    check('S17: lock message shown', err.includes('נסה מאוחר יותר'), err);
+    check('S17: still on login screen', visibleScreens(doc).join(',') === 'screen-login');
+    check('S17: no console exceptions', errors.length === 0, errors.join(' | '));
     dom.window.close();
   }
 
