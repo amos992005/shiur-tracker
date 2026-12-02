@@ -34,25 +34,40 @@ function visibleScreens(doc) {
 }
 
 /* ---------- Supabase מדומה (chainable, thenable) ---------- */
-function makeStubSupabase({ students, failStudents = false } = {}) {
-  const rows = { shiur_students: students, shiur_absences: [] };
+function makeStubSupabase({ students, failStudents = false, dbState }) {
+  const st = dbState || {
+    rows: { shiur_students: students, shiur_absences: [] },
+    intervals: [],
+    inserts: [], updates: [], deletes: [],
+    createdSeq: 0,
+  };
   const ok = (data) => Promise.resolve({ data, error: null });
   function builder(table) {
     const b = {};
     for (const m of ['select', 'eq', 'order', 'gte', 'lte']) b[m] = () => b;
-    b.insert = () => ok([]);
-    b.update = () => ok([]);
-    b.delete = () => ok([]);
+    b.insert = (row) => {
+      st.inserts.push(row);
+      const stored = {
+        ...row,
+        id: 'new-' + (++st.createdSeq),
+        created_at: st.createdNow || '2026-12-02T10:00:00.000Z',
+        updated_at: null,
+      };
+      st.rows.shiur_absences.push(stored);
+      return ok([stored]);
+    };
+    b.update = (row) => { st.updates.push(row); return b; };
+    b.delete = () => { st.deletes.push(true); return b; };
     b.then = (res, rej) =>
       (failStudents && table === 'shiur_students'
         ? Promise.resolve({ data: null, error: { message: 'network down (simulated)' } })
-        : ok(rows[table] || [])
+        : ok(st.rows[table] || [])
       ).then(res, rej);
     return b;
   }
   return {
     from: (t) => builder(t),
-    rpc: () => Promise.resolve({ data: [], error: null }),
+    rpc: () => Promise.resolve({ data: st.intervals || [], error: null }),
     channel: () => {
       const c = {
         on() { return c; },
@@ -64,7 +79,7 @@ function makeStubSupabase({ students, failStudents = false } = {}) {
 }
 
 /* ---------- הרצת תרחיש ---------- */
-async function boot({ students = STUDENTS, failStudents = false, session = null, rawSession, noSupabase = false, noCryptoSubtle = false } = {}) {
+async function boot({ students = STUDENTS, failStudents = false, session = null, rawSession, noSupabase = false, noCryptoSubtle = false, dbState, openImpl } = {}) {
   const uncaught = [];   // חריגות בלתי-נתפסות (מה שבאמת חוזרים עליו)
   const consoleErrs = []; // לוגי console.error מכוונים (כולל שגיאות שטופלו)
   const vc = new VirtualConsole();
@@ -85,8 +100,8 @@ async function boot({ students = STUDENTS, failStudents = false, session = null,
     try { Object.defineProperty(w.crypto, 'subtle', { value: undefined, configurable: true }); } catch (_) { /* best effort */ }
   }
   w.Element.prototype.scrollIntoView = function () {};
-  w.open = () => null; // חלונות פופ-אפ לא נפתחים ב-jsdom
-  if (!noSupabase) w.supabase = { createClient: () => makeStubSupabase({ students, failStudents }) };
+  w.open = openImpl || (() => null); // חלונות פופ-אפ לא נפתחים ב-jsdom כברירת מחדל
+  if (!noSupabase) w.supabase = { createClient: () => makeStubSupabase({ students, failStudents, dbState }) };
   if (rawSession !== undefined) w.localStorage.setItem(SESSION_KEY, rawSession);
   if (session) w.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
 
@@ -288,6 +303,199 @@ async function main() {
       const vis = SCREENS.filter((id) => !w.document.getElementById(id).classList.contains('hidden'));
       check('S11: safety net restores login screen after total JS failure', vis.length === 1 && vis[0] === 'screen-login', vis.join(','));
     }
+    dom.window.close();
+  }
+
+/* ---------- תרחיש 12: עדכון 2 — לחיצה על "מחק" לא פותחת כרטיס פרטים ---------- */
+  {
+    const absences = [{
+      id: 'abs-1', student_id: 'u-1', absence_date: new Date().toISOString().slice(0, 10),
+      start_time: '09:00:00', end_time: '10:00:00', reason: 'רופא',
+      created_at: '2026-12-02T08:37:00Z', updated_at: null, created_by: 'student',
+    }];
+    const dbState = {
+      rows: { shiur_students: STUDENTS, shiur_absences: absences },
+      intervals: [], inserts: [], updates: [], deletes: [], createdSeq: 0,
+    };
+    const { dom, w, doc, errors } = await boot({ dbState });
+    doc.querySelector('.login-option[data-name="עמוס עובדיה"]')
+      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    doc.getElementById('admin-password-input').value = '215589';
+    doc.getElementById('admin-login-form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    const row = doc.querySelector('#day-list [data-absence-id]');
+    check('S12: day-list row has helper registration time',
+      !!row && row.textContent.includes('נרשם'));
+    const del = doc.querySelector('#day-list button[data-act="del-absence"]');
+    del.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    check('S12: delete button does NOT open details modal',
+      doc.getElementById('modal-detail').classList.contains('hidden'));
+    check('S12: delete button opens confirm modal instead',
+      !doc.getElementById('modal-confirm').classList.contains('hidden'));
+    doc.getElementById('confirm-cancel').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    row.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    const detail = doc.getElementById('modal-detail');
+    check('S12: clicking the row opens details modal',
+      !detail.classList.contains('hidden'));
+    const txt = doc.getElementById('detail-body').textContent;
+    check('S12: details show student name', txt.includes('אביעד פלקסין'));
+    check('S12: details show registration timestamp',
+      /נרשם ביום .*12\/2026|נרשם ביום/.test(txt) && txt.includes('10:37'));
+    check('S12: details show created_by', txt.includes('התלמיד עצמו'));
+    check('S12: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+/* ---------- תרחיש 13: עדכון 2 — created_by נשלח ביצירה ולא נשלח בעריכה ---------- */
+  {
+    const dbState = {
+      rows: { shiur_students: STUDENTS, shiur_absences: [] },
+      intervals: [], inserts: [], updates: [], deletes: [], createdSeq: 0,
+    };
+    const { dom, w, doc, errors } = await boot({ dbState });
+    doc.querySelector('.login-option[data-name="עמוס עובדיה"]')
+      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    doc.getElementById('admin-password-input').value = '215589';
+    doc.getElementById('admin-login-form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    // בוחרים תלמיד בטופס המנהל
+    const search = doc.getElementById('student-search');
+    search.value = 'אביעד';
+    search.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 20));
+    const opt = doc.querySelector('#student-dropdown .student-option');
+    opt.dispatchEvent(new w.Event('pointerdown', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 20));
+    doc.getElementById('start-time').value = '09:00';
+    doc.getElementById('end-time').value = '10:00';
+    doc.getElementById('absence-form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    const ins = dbState.inserts[dbState.inserts.length - 1];
+    check('S13: admin insert includes created_by=admin', !!ins && ins.created_by === 'admin', JSON.stringify(ins));
+    check('S13: admin insert does NOT include created_at', !!ins && !('created_at' in ins));
+
+    // עריכה: created_at ו-created_by לא נשלחים ב-update
+    // מכניסים היעדרות קיימת לטבלה המדומה ומרעננים את ציר הזמן/רשימת היום
+    const existing = {
+      id: 'abs-edit', student_id: 'u-1', absence_date: doc.getElementById('absence-date').value,
+      start_time: '09:00', end_time: '10:00', reason: 'ישן', created_at: '2026-12-01T08:00:00Z', created_by: 'student',
+    };
+    dbState.rows.shiur_absences.push(existing);
+    doc.getElementById('btn-today').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 120));
+    const editBtn = doc.querySelector('#day-list button[data-act="edit-absence"]');
+    check('S13: edit button rendered for existing row', !!editBtn);
+    editBtn.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 60));
+    doc.getElementById('absence-form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 100));
+    // אישור חריגה/כפילות עשוי לקפוץ — מאשר אם צריך
+    const okBtn = doc.getElementById('confirm-ok');
+    if (!doc.getElementById('modal-confirm').classList.contains('hidden')) {
+      okBtn.dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const upd = dbState.updates[dbState.updates.length - 1];
+    check('S13: update payload has no created_at', !!upd && !('created_at' in upd), JSON.stringify(upd));
+    check('S13: update payload has no created_by', !!upd && !('created_by' in upd));
+    check('S13: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+/* ---------- תרחיש 14: עדכון 1 — שמירה עם חריגה פותחת ווטסאפ אוטומטית ---------- */
+  {
+    const opens = [];
+    const dbState = {
+      rows: { shiur_students: STUDENTS, shiur_absences: [] },
+      intervals: [
+        { iv_start: '09:00:00', iv_end: '10:00:00', others: 5 }, // כולל אותי = 6/5
+      ],
+      inserts: [], updates: [], deletes: [], createdSeq: 0,
+    };
+    const fakeWin = { closed: false, location: { href: '' }, close() { this.closed = true; } };
+    const { dom, w, doc, errors } = await boot({
+      dbState,
+      openImpl: (url) => { opens.push({ type: 'open', url }); return url ? fakeWin : fakeWin; },
+    });
+    doc.querySelector('.login-option[data-name="אביעד פלקסין"]')
+      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 120));
+
+    const today = doc.getElementById('s-date').value;
+    doc.getElementById('s-start-time').value = '09:00';
+    doc.getElementById('s-end-time').value = '10:00';
+    doc.getElementById('s-start-time').dispatchEvent(new w.Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 80));
+
+    doc.getElementById('student-absence-form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 250));
+
+    check('S14: student insert sent created_by=student',
+      dbState.inserts.length === 1 && dbState.inserts[0].created_by === 'student', JSON.stringify(dbState.inserts));
+    check('S14: pre-opened blank window during click (before await)',
+      opens.some((o) => o.url === ''));
+    check('S14: whatsapp window navigated to wa.me/972502102284',
+      fakeWin.location.href.startsWith('https://wa.me/972502102284?text='), fakeWin.location.href.slice(0, 60));
+    const decoded = decodeURIComponent(fakeWin.location.href.split('text=')[1] || '');
+    check('S14: message includes student name', decoded.includes('אביעד פלקסין'));
+    check('S14: message includes 6/5 and exact range', decoded.includes('(6/5)') && decoded.includes('09:00–10:00'));
+    check('S14: date used is the selected date', decoded.includes(today.split('-').reverse().join('/')) || decoded.includes('בדצמבר'));
+    check('S14: modal is NOT shown immediately (fallback only on return)',
+      doc.getElementById('modal-whatsapp').classList.contains('hidden'));
+    // מדמים חזרה לטאב — המודאל גיבוי אמור להופיע
+    w.dispatchEvent(new w.Event('focus'));
+    await new Promise((r) => setTimeout(r, 60));
+    check('S14: modal appears as fallback when returning to tab',
+      !doc.getElementById('modal-whatsapp').classList.contains('hidden'));
+    check('S14: fallback modal has wa.me href',
+      doc.getElementById('wa-send-btn').getAttribute('href').startsWith('https://wa.me/972502102284?text='));
+    check('S14: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+/* ---------- תרחיש 15: עדכון 1 — שמירה ללא חריגה לא פותחת ווטסאפ ---------- */
+  {
+    const opens = [];
+    const dbState = {
+      rows: { shiur_students: STUDENTS, shiur_absences: [] },
+      intervals: [{ iv_start: '09:00:00', iv_end: '10:00:00', others: 2 }], // 3/5
+      inserts: [], updates: [], deletes: [], createdSeq: 0,
+    };
+    const { dom, w, doc, errors } = await boot({
+      dbState,
+      openImpl: (url) => { opens.push({ type: 'open', url }); return null; },
+    });
+    doc.querySelector('.login-option[data-name="אביעד פלקסין"]')
+      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 120));
+    doc.getElementById('s-start-time').value = '09:00';
+    doc.getElementById('s-end-time').value = '10:00';
+    doc.getElementById('s-start-time').dispatchEvent(new w.Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 80));
+    doc.getElementById('student-absence-form')
+      .dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 250));
+
+    check('S15: no whatsapp window/navigation opened', opens.length === 0, JSON.stringify(opens));
+    check('S15: success toast shown instead',
+      doc.getElementById('toasts').textContent.includes('נשמרה'));
+    check('S15: whatsapp modal stays hidden',
+      doc.getElementById('modal-whatsapp').classList.contains('hidden'));
+    check('S15: no console exceptions', errors.length === 0, errors.join(' | '));
     dom.window.close();
   }
 

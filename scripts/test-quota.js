@@ -277,5 +277,156 @@ check('parse 17:45', toMin('17:45') === 1065);
   check('case11 encoded', decodeURIComponent(link.split('text=')[1]) === 'שלום עמוס');
 }
 
+/* ---------- בדיקות עדכון 2: מיון ומועד רישום ---------- */
+function jerusalemParts(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat('he-IL', {
+    timeZone: 'Asia/Jerusalem',
+    weekday: 'long',
+    day: '2-digit', month: '2-digit', year: 'numeric',
+    hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(d);
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+  return {
+    weekday: get('weekday'), day: get('day'), month: get('month'),
+    year: get('year'), hour: get('hour'), minute: get('minute'),
+  };
+}
+function fmtRegisteredAt(iso) {
+  const p = jerusalemParts(iso);
+  if (!p) return '';
+  return `נרשם ביום ${p.weekday}, ${p.day}/${p.month}/${p.year} בשעה ${p.hour}:${p.minute}`;
+}
+function fmtRegisteredShort(iso) {
+  const p = jerusalemParts(iso);
+  if (!p) return '';
+  return `${p.day}/${p.month} ${p.hour}:${p.minute}`;
+}
+function createdByLabel(v) {
+  if (v === 'student') return 'התלמיד עצמו';
+  if (v === 'admin') return 'המנהל';
+  return 'לא ידוע';
+}
+function createdAtMs(a) {
+  if (!a || !a.created_at) return null;
+  const t = Date.parse(a.created_at);
+  return Number.isFinite(t) ? t : null;
+}
+function compareByCreatedAt(a, b) {
+  const ta = createdAtMs(a), tb = createdAtMs(b);
+  if (ta === null && tb === null) return 0;
+  if (ta === null) return -1;
+  if (tb === null) return 1;
+  return ta - tb;
+}
+function sortAbsencesByCreatedAt(arr) {
+  return arr
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => compareByCreatedAt(x.a, y.a) || x.i - y.i)
+    .map((x) => x.a);
+}
+function markOverQuota(sortedAbsences) {
+  const seen = new Set();
+  let place = 0;
+  return sortedAbsences.map((a) => {
+    let counted = false;
+    if (!seen.has(a.student_id)) {
+      seen.add(a.student_id);
+      place++;
+      counted = true;
+    }
+    return { absence: a, place: counted ? place : null, over: counted && place > MAX_MISSING };
+  });
+}
+function analyzeViolationMembers(violation, dayAbs) {
+  const pts = new Set([violation.from, violation.to]);
+  for (const a of dayAbs) {
+    const s = Math.max(violation.from, toMin(a.start_time));
+    const e = Math.min(violation.to, toMin(a.end_time));
+    if (s < e) { pts.add(s); pts.add(e); }
+  }
+  const sorted = [...pts].sort((x, y) => x - y);
+  const overIds = new Set();
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i], b = sorted[i + 1];
+    const present = dayAbs.filter((x) => toMin(x.start_time) < b && toMin(x.end_time) > a);
+    for (const m of markOverQuota(sortAbsencesByCreatedAt(present))) {
+      if (m.over) overIds.add(m.absence.id);
+    }
+  }
+  return sortAbsencesByCreatedAt(violation.members).map((a) => ({ absence: a, over: overIds.has(a.id) }));
+}
+
+// 12) מיון לפי created_at: NULL ראשון, אח"כ כרונולוגי, יציב לשוויון
+{
+  const rows = [
+    { id: 'late', created_at: '2026-12-03T12:00:00Z' },
+    { id: 'old-null', created_at: null },
+    { id: 'early', created_at: '2026-12-03T08:00:00Z' },
+    { id: 'old-undef' },
+  ];
+  const sorted = sortAbsencesByCreatedAt(rows).map((r) => r.id);
+  check('case12 null/undefined first (legacy rows)', sorted[0] === 'old-null' && sorted[1] === 'old-undef', sorted.join(','));
+  check('case12 then chronological', sorted[2] === 'early' && sorted[3] === 'late', sorted.join(','));
+}
+
+// 13) מי חוצה את המכסה: מקומות 6 ו-7 בלבד
+{
+  const rows = ['a','b','c','d','e','f','g'].map((id, i) => ({
+    id, student_id: id, created_at: `2026-12-03T${String(8 + i).padStart(2, '0')}:00:00Z`,
+  }));
+  const marked = markOverQuota(sortAbsencesByCreatedAt(rows));
+  const over = marked.filter((m) => m.over).map((m) => m.absence.id);
+  check('case13 places 6+7 marked', over.join(',') === 'f,g', over.join(','));
+  check('case13 place 5 not marked', marked[4].place === 5 && marked[4].over === false);
+  check('case13 order is registration order', marked.map((m) => m.absence.id).join('') === 'abcdefg');
+}
+
+// 14) כפילויות של אותו תלמיד לא מקדמות מקום בתור
+{
+  const rows = [
+    { id: 'a1', student_id: 'A', created_at: '2026-12-03T08:00:00Z' },
+    { id: 'a2', student_id: 'A', created_at: '2026-12-03T09:00:00Z' },
+    { id: 'b', student_id: 'B', created_at: '2026-12-03T10:00:00Z' },
+  ];
+  const marked = markOverQuota(sortAbsencesByCreatedAt(rows));
+  check('case14 duplicate student counted once', marked[1].place === null && marked[2].place === 2);
+}
+
+// 15) ניתוח חריגה מרובת-טווחים: מי שחוצה מכסה בטווח אחד מסומן גם בתצוגה המאוחדת
+{
+  const mk = (id, sid, start, end, createdAt) => ({
+    id, student_id: sid, start_time: start, end_time: end, created_at: createdAt, name: sid,
+  });
+  const dayAbs = [
+    mk('a', 'A', '09:00', '10:00', '2026-12-03T07:00:00Z'),
+    mk('b', 'B', '09:00', '10:00', '2026-12-03T07:01:00Z'),
+    mk('c', 'C', '09:00', '10:00', '2026-12-03T07:02:00Z'),
+    mk('d', 'D', '09:00', '10:00', '2026-12-03T07:03:00Z'),
+    mk('e', 'E', '09:00', '10:00', '2026-12-03T07:04:00Z'),
+    mk('f', 'F', '09:30', '11:00', '2026-12-03T07:05:00Z'),
+    mk('g', 'G', '10:00', '11:00', '2026-12-03T07:06:00Z'),
+  ];
+  const vols = scanDayViolations(dayAbs);
+  check('case15 one merged violation', vols.length === 1, JSON.stringify(vols.map(v => `${v.from}-${v.to}`)));
+  const members = analyzeViolationMembers(vols[0], dayAbs);
+  const overIds = members.filter((m) => m.over).map((m) => m.absence.id).join(',');
+  // בטווח 09:30-10:00 יש A-F (6) → F חוצה; בטווח 10:00-11:00 יש F,G (2) → איש לא חוצה.
+  check('case15 only F marked as over-quota', overIds === 'f', overIds);
+  check('case15 sorted by registration order', members.map((m) => m.absence.id).join(',') === 'a,b,c,d,e,f');
+}
+
+// 16) פורמט מועד רישום בעברית/Asia-Jerusalem
+{
+  // 2026-03-12T11:37:00Z = 13:37 בישראל (UTC+2 בחורף)
+  const txt = fmtRegisteredAt('2026-03-12T11:37:00Z');
+  check('case16 full Hebrew registration format', /נרשם ביום .*12\/03\/2026 בשעה 13:37/.test(txt), txt);
+  check('case16 short format', fmtRegisteredShort('2026-03-12T11:37:00Z') === '12/03 13:37', fmtRegisteredShort('2026-03-12T11:37:00Z'));
+  check('case16 invalid date → empty', fmtRegisteredAt('not-a-date') === '');
+  check('case16 created_by labels', createdByLabel('student') === 'התלמיד עצמו' && createdByLabel('admin') === 'המנהל' && createdByLabel(null) === 'לא ידוע');
+}
+
 console.log(failures === 0 ? '\n🎉 ALL TESTS PASSED' : `\n💥 ${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);

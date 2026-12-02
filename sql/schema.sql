@@ -134,3 +134,42 @@ as $$
 $$;
 
 grant execute on function public.shiur_quota_intervals(date, time, time, uuid) to anon, authenticated;
+
+-- ============================================================================
+-- v3: מטא-דאטה של מועד הרישום (עדכון 2 — מנהל בלבד)
+-- תוספתי בלבד. created_at מגיע מהשרת בלבד (DEFAULT now()) ואינו נשלח
+-- מהקליינט. שורות ישנות נשארות עם הערך הקיים/NULL ולא "ממולאות" ב-now()
+-- כדי לא לזייף מידע היסטורי.
+-- ============================================================================
+alter table public.shiur_absences add column if not exists created_at timestamptz;
+alter table public.shiur_absences alter column created_at set default now();
+alter table public.shiur_absences add column if not exists updated_at timestamptz;
+alter table public.shiur_absences add column if not exists created_by text;
+
+create or replace function public.shiur_set_updated_at()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+    new.updated_at := now();
+    return new;
+end;
+$$;
+
+do $$
+begin
+    if not exists (
+        select 1 from pg_trigger
+        where tgrelid = 'public.shiur_absences'::regclass
+          and tgname = 'shiur_absences_set_updated_at'
+          and not tgisinternal
+    ) then
+        create trigger shiur_absences_set_updated_at
+            before update on public.shiur_absences
+            for each row execute function public.shiur_set_updated_at();
+    end if;
+end $$;
+
+-- created_at / updated_at / created_by כלולים באותן הרשאות anon הקיימות.
+grant select, insert, update, delete on public.shiur_absences to anon, authenticated;

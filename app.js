@@ -96,6 +96,104 @@ function dateLabel(dateStr) {
   return '';
 }
 
+/* ---------- מועד רישום (created_at) ---------- */
+/* created_at מגיע מהשרת כ-timestamptz. מציגים אותו תמיד ב-Asia/Jerusalem. */
+function jerusalemParts(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat('he-IL', {
+    timeZone: 'Asia/Jerusalem',
+    weekday: 'long',
+    day: '2-digit', month: '2-digit', year: 'numeric',
+    hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(d);
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+  return {
+    weekday: get('weekday'), day: get('day'), month: get('month'),
+    year: get('year'), hour: get('hour'), minute: get('minute'),
+  };
+}
+function fmtRegisteredAt(iso) {
+  const p = jerusalemParts(iso);
+  if (!p) return '';
+  return `נרשם ביום ${p.weekday}, ${p.day}/${p.month}/${p.year} בשעה ${p.hour}:${p.minute}`;
+}
+function fmtRegisteredShort(iso) {
+  const p = jerusalemParts(iso);
+  if (!p) return '';
+  return `${p.day}/${p.month} ${p.hour}:${p.minute}`;
+}
+function createdByLabel(v) {
+  if (v === 'student') return 'התלמיד עצמו';
+  if (v === 'admin') return 'המנהל';
+  return 'לא ידוע';
+}
+
+/* מיון לפי זמן רישום: created_at חסר = נרשם לפני העדכון → בתחילת הרשימה */
+function createdAtMs(a) {
+  if (!a || !a.created_at) return null;
+  const t = Date.parse(a.created_at);
+  return Number.isFinite(t) ? t : null;
+}
+function compareByCreatedAt(a, b) {
+  const ta = createdAtMs(a), tb = createdAtMs(b);
+  if (ta === null && tb === null) return 0;
+  if (ta === null) return -1;
+  if (tb === null) return 1;
+  return ta - tb;
+}
+function sortAbsencesByCreatedAt(arr) {
+  return arr
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => compareByCreatedAt(x.a, y.a) || x.i - y.i)
+    .map((x) => x.a);
+}
+
+/* סימון מי ש"חצה את המכסה": לפי סדר הרישום, מקום 6 ומעלה.
+   מקבל מערך שכבר ממוין created_at עולה (NULL ראשון). */
+function markOverQuota(sortedAbsences) {
+  const seen = new Set();
+  let place = 0;
+  return sortedAbsences.map((a) => {
+    let counted = false;
+    if (!seen.has(a.student_id)) {
+      seen.add(a.student_id);
+      place++;
+      counted = true;
+    }
+    return { absence: a, place: counted ? place : null, over: counted && place > MAX_MISSING };
+  });
+}
+
+/* חריגה עשויה להתמזג על כמה טווחי זמן עם הרכבים שונים.
+   לכן מחשבים לכל סגמנט נקודתי [a,b) מי נכח, ממיינים את הנוכחים לפי
+   created_at ומסמנים את מקום 6+ כ"חצה את המכסה". מי שמסומן באחד
+   הסגמנטים יסומן גם בתצוגה המאוחדת; סדר התצוגה הוא לפי created_at. */
+function analyzeViolationMembers(violation, dayAbs) {
+  const pts = new Set([violation.from, violation.to]);
+  for (const a of dayAbs) {
+    const s = Math.max(violation.from, toMin(a.start_time));
+    const e = Math.min(violation.to, toMin(a.end_time));
+    if (s < e) { pts.add(s); pts.add(e); }
+  }
+  const sorted = [...pts].sort((x, y) => x - y);
+  const overIds = new Set();
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i], b = sorted[i + 1];
+    const present = dayAbs.filter(
+      (x) => toMin(x.start_time) < b && toMin(x.end_time) > a
+    );
+    for (const m of markOverQuota(sortAbsencesByCreatedAt(present))) {
+      if (m.over) overIds.add(m.absence.id);
+    }
+  }
+  return sortAbsencesByCreatedAt(violation.members).map((a) => ({
+    absence: a,
+    over: overIds.has(a.id),
+  }));
+}
+
 /* סטטוס לפי מספר חסרים: ירוק 0–4, כתום 5, אדום 6+ */
 function countStatus(n) {
   if (n <= 4) return 'ok';
@@ -739,7 +837,14 @@ function renderHub() {
                 <span dir="ltr" class="font-extrabold text-rose-700">${minToHHMM(v.from)}–${minToHHMM(v.to)}</span>
                 <span class="font-bold text-rose-600">${v.maxCount}/${MAX_MISSING} חסרים</span>
                 <span class="flex flex-wrap gap-1 mt-1">
-                  ${v.members.map((m) => `<span class="chip bg-rose-50 border-rose-200 text-slate-700">${esc(nameOf(m))}</span>`).join('')}
+                  ${analyzeViolationMembers(v, byDate.get(e.date) || []).map(({ absence, over }) => `
+                    <button type="button" data-detail-id="${absence.id}"
+                      class="chip ${over ? 'bg-rose-600 border-rose-700 text-white' : 'bg-rose-50 border-rose-200 text-slate-700'} hover:brightness-95 transition"
+                      title="${over ? 'חצה את המכסה · ' : ''}${esc(fmtRegisteredAt(absence.created_at) || 'נרשם לפני עדכון זה')}">
+                      ${over ? '⚠️ ' : ''}${esc(nameOf(absence))}
+                      <span class="text-[10px] font-semibold ${over ? 'text-rose-100' : 'text-slate-400'}" dir="ltr">${absence.created_at ? esc(fmtRegisteredShort(absence.created_at)) : 'לפני עדכון'}</span>
+                      ${over ? '<span class="text-[10px] font-extrabold">· חצה את המכסה</span>' : ''}
+                    </button>`).join('')}
                 </span>
               </div>`).join('')}
           </div>`).join('')}
@@ -782,7 +887,9 @@ function renderTimeline() {
       const names = inSlot.length
         ? inSlot.map((a) => {
             const tip = `עד ${minToHHMM(toMin(a.end_time))}${a.reason ? ' · ' + a.reason : ''}`;
-            return `<span class="chip bg-white border-slate-200 text-slate-700" title="${esc(tip)}">${esc(nameOf(a))}</span>`;
+            return `<button type="button" data-detail-id="${a.id}"
+              class="chip bg-white border-slate-200 text-slate-700 hover:bg-indigo-50 hover:border-indigo-300 transition"
+              title="${esc(tip)} · ${esc(fmtRegisteredAt(a.created_at) || 'נרשם לפני עדכון זה')}">${esc(nameOf(a))}</button>`;
           }).join('')
         : '<span class="text-xs text-slate-400">—</span>';
       html += `
@@ -811,6 +918,10 @@ function renderDayList() {
     .sort((a, b) =>
       toMin(a.start_time) - toMin(b.start_time) ||
       nameOf(a).localeCompare(nameOf(b), 'he'));
+  const byCreation = [...abs].sort((a, b) =>
+    compareByCreatedAt(a, b) ||
+    toMin(a.start_time) - toMin(b.start_time) ||
+    nameOf(a).localeCompare(nameOf(b), 'he'));
 
   if (abs.length === 0) {
     wrap.innerHTML = `
@@ -819,15 +930,19 @@ function renderDayList() {
       </div>`;
     return;
   }
-  wrap.innerHTML = abs.map((a) => {
+  const rowHtml = (a) => {
     const reason = a.reason
       ? `<div class="mt-1"><span class="chip bg-indigo-50 border-indigo-200 text-indigo-700">📌 ${esc(a.reason)}</span></div>`
       : '';
+    const reg = a.created_at
+      ? `נרשם ${esc(fmtRegisteredShort(a.created_at))}`
+      : 'נרשם לפני עדכון זה';
     return `
-      <div class="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5" data-absence-id="${a.id}">
+      <div class="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 cursor-pointer hover:border-indigo-300 hover:bg-indigo-50/40 transition" data-absence-id="${a.id}" role="button" tabindex="0">
         <div class="flex-1 min-w-0">
           <div class="font-bold text-sm">${esc(nameOf(a))}</div>
           <div class="text-xs text-slate-500 mt-0.5" dir="ltr">${minToHHMM(toMin(a.start_time))} – ${minToHHMM(toMin(a.end_time))}</div>
+          <div class="text-[11px] text-slate-400 font-semibold mt-0.5">🕒 ${reg}</div>
           ${reason}
         </div>
         <div class="flex gap-1.5 shrink-0">
@@ -835,7 +950,8 @@ function renderDayList() {
           <button class="btn-outline px-2.5 py-1.5 text-xs !text-rose-600 !border-rose-200 hover:!bg-rose-50" data-act="del-absence" data-id="${a.id}">🗑️ מחק</button>
         </div>
       </div>`;
-  }).join('');
+  };
+  wrap.innerHTML = byCreation.map(rowHtml).join('');
 }
 
 /* ============================================================
@@ -1084,6 +1200,9 @@ function askConfirmQuota(issues, payload, studentName) {
 
 async function saveAbsence(payload) {
   try {
+    const isEdit = !!state.editingId;
+    // created_at לעולם לא נשלח — הוא נקבע בשרת בלבד (DEFAULT now()).
+    // בעריכה לא נוגעים ב-created_at/created_by; הטריגר בשרת מעדכן updated_at.
     const row = {
       student_id: payload.studentId,
       absence_date: payload.dateStr,
@@ -1092,9 +1211,10 @@ async function saveAbsence(payload) {
       reason: payload.reason || null,
     };
     let error;
-    if (state.editingId) {
+    if (isEdit) {
       ({ error } = await db.from('shiur_absences').update(row).eq('id', state.editingId));
     } else {
+      row.created_by = payload.createdBy || (state.session && state.session.isAdmin ? 'admin' : 'student');
       ({ error } = await db.from('shiur_absences').insert(row));
     }
     if (error) throw error;
@@ -1109,6 +1229,116 @@ async function saveAbsence(payload) {
   } catch (e) {
     console.error(e);
     toast('השמירה נכשלה: ' + e.message, 'error');
+  }
+}
+
+/* ============================================================
+   עדכון 1: פתיחת ווטסאפ אוטומטית בעת חריגה (ממשק תלמיד)
+   ============================================================ */
+let waAutoTimer = null;
+let waFocusHandler = null;
+
+function buildOverQuotaWhatsApp(payload, vols) {
+  const max = Math.max(...vols.map((v) => v.max));
+  return buildWhatsAppText({
+    name: state.session.name,
+    dateStr: payload.dateStr,
+    startMin: payload.startMin,
+    endMin: payload.endMin,
+    reason: payload.reason,
+    maxCount: max,
+    ranges: vols,
+  });
+}
+
+/* נסיון פתיחה סינכרוני בתוך אירוע הלחיצה — לפני ה-await של השמירה.
+   זה מה שמונע חסימת פופ-אפ בדפדפני מובייל (ה-window נפתח ב-user gesture). */
+function preopenWhatsAppWindow(shouldOpen) {
+  if (!shouldOpen) return null;
+  let w = null;
+  try { w = window.open('', '_blank'); } catch (_) { w = null; }
+  return w || null;
+}
+
+/* הצגת הודעת מעבר קצרה ושמירת מצב למקרה של ניווט באותו טאב.
+   שומרים את המצב כדי שהמסך יישאר הגיוני גם אחרי חזרה מהווטסאפ. */
+function showWhatsAppRedirectNotice() {
+  let el = document.getElementById('wa-redirect-notice');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'wa-redirect-notice';
+    el.className = 'fixed inset-0 z-[90] flex items-center justify-center bg-slate-900/70 p-4';
+    el.innerHTML = `
+      <div class="card p-5 max-w-sm text-center">
+        <div class="text-3xl">💬</div>
+        <div class="font-extrabold text-emerald-700 mt-2">ההיעדרות נשמרה!</div>
+        <div class="text-sm text-slate-600 font-semibold mt-1">פותח ווטסאפ לעדכון עמוס…</div>
+      </div>`;
+    document.body.appendChild(el);
+  }
+  el.classList.remove('hidden');
+  setTimeout(() => { try { el.remove(); } catch (_) { /* ignore */ } }, 2500);
+}
+
+function hideWhatsAppRedirectNotice() {
+  const el = document.getElementById('wa-redirect-notice');
+  if (el) { try { el.remove(); } catch (_) { /* ignore */ } }
+}
+
+/* אחרי שהשמירה הצליחה ויש חריגה: מפנים את החלון שפתחנו מראש ל-wa.me.
+   אם הוא נחסם (null) — נווטים באותו טאב. במקביל מציגים את המודאל
+   רק כשהתלמיד חוזר לטאב (focus/visibilitychange), כגיבוי לשליחה ידנית. */
+function autoOpenWhatsApp(msg, preOpenedWindow) {
+  const url = waLink(msg);
+  showWhatsAppRedirectNotice();
+  let opened = false;
+  if (preOpenedWindow && !preOpenedWindow.closed) {
+    try {
+      preOpenedWindow.location.href = url;
+      opened = true;
+    } catch (_) { opened = false; }
+  }
+  if (opened) {
+    // הפתיחה אוטומטית הצליחה. המודאל הוא גיבוי בלבד ויוצג רק כשתחזור לטאב.
+    armWhatsAppReturnFallback(msg);
+  } else {
+    // חוסם פופ-אפים / לא ניתן היה לפתוח: ניווט ישיר באותו טאב.
+    // ההיעדרות כבר שמורה — התלמיד יחזור עם כפתור "חזרה".
+    try { window.location.href = url; } catch (_) { /* ignore */ }
+    // אם מסיבה כלשהי הניווט לא יצא לפועל, נציג את המודאל כגיבוי.
+    setTimeout(() => {
+      if (!document.hidden) {
+        hideWhatsAppRedirectNotice();
+        if (!isModalOpen('#modal-whatsapp')) openWhatsAppModal(msg);
+      }
+    }, 1500);
+    armWhatsAppReturnFallback(msg);
+  }
+}
+
+/* המודאל נשאר פתוח כגיבוי, אבל אם הוא נסגר בטעות — נציג אותו שוב
+   בפעם הראשונה שהתלמיד חוזר לטאב, כדי שלא ישכח לעדכן את עמוס. */
+function armWhatsAppReturnFallback(msg) {
+  clearWhatsAppReturnFallback();
+  const handler = () => {
+    if (!document.hidden) {
+      clearWhatsAppReturnFallback();
+      if (!isModalOpen('#modal-whatsapp')) openWhatsAppModal(msg);
+    }
+  };
+  waFocusHandler = handler;
+  document.addEventListener('visibilitychange', handler);
+  window.addEventListener('focus', handler);
+  clearTimeout(waAutoTimer);
+  waAutoTimer = setTimeout(clearWhatsAppReturnFallback, 10 * 60 * 1000);
+}
+function clearWhatsAppReturnFallback() {
+  clearTimeout(waAutoTimer);
+  waAutoTimer = null;
+  if (waFocusHandler) {
+    document.removeEventListener('visibilitychange', waFocusHandler);
+    window.removeEventListener('focus', waFocusHandler);
+    waFocusHandler = null;
   }
 }
 
@@ -1238,6 +1468,17 @@ async function onSubmitStudentAbsence(e) {
       toMin(a.start_time) < payload.endMin && toMin(a.end_time) > payload.startMin);
     if (overlap) toast('הערה: קיימת כבר היעדרות חופפת לך ביום זה', 'info');
   }
+  // האם לפי הנתונים שכבר נטענו לכרטיס המכסה צפויה חריגה?
+  // (בדיקה סינכרונית בלבד — לא מאבדים את ה-user gesture עם await)
+  const preIntervals = state.intervalCache.get(payload.dateStr) || null;
+  const willViolate = preIntervals
+    ? studentViolationsFromIntervals(preIntervals, payload.startMin, payload.endMin).length > 0
+    : false;
+  // פתיחה סינכרונית בתוך אירוע הלחיצה, לפני await — כדי לעקוף חוסמי פופ-אפ.
+  const preOpened = preopenWhatsAppWindow(willViolate);
+
+  const isEdit = !!state.editingId;
+  // created_at מגיע מהשרת בלבד. ביצירה שולחים created_by; בעריכה לא נוגעים בו.
   const row = {
     student_id: state.session.studentId,
     absence_date: payload.dateStr,
@@ -1245,19 +1486,21 @@ async function onSubmitStudentAbsence(e) {
     end_time: minToHHMM(payload.endMin),
     reason: payload.reason || null,
   };
+  if (!isEdit) row.created_by = 'student';
   try {
     let err;
-    if (state.editingId) {
+    if (isEdit) {
       ({ error: err } = await db.from('shiur_absences').update(row).eq('id', state.editingId));
     } else {
       ({ error: err } = await db.from('shiur_absences').insert(row));
     }
     if (err) throw err;
   } catch (e2) {
+    if (preOpened && !preOpened.closed) { try { preOpened.close(); } catch (_) { /* ignore */ } }
     toast('השמירה נכשלה: ' + e2.message, 'error');
     return;
   }
-  const wasEditing = !!state.editingId;
+  const wasEditing = isEdit;
   resetStudentForm();
   state.intervalCache.delete(payload.dateStr);
   await refreshData();
@@ -1266,19 +1509,12 @@ async function onSubmitStudentAbsence(e) {
   try { post = await getIntervals(payload.dateStr); } catch (_) { post = []; }
   const vols = studentViolationsFromIntervals(post, payload.startMin, payload.endMin);
   if (vols.length) {
-    const max = Math.max(...vols.map((v) => v.max));
-    const msg = buildWhatsAppText({
-      name: state.session.name,
-      dateStr: payload.dateStr,
-      startMin: payload.startMin,
-      endMin: payload.endMin,
-      reason: payload.reason,
-      maxCount: max,
-      ranges: vols,
-    });
-    openWhatsAppModal(msg);
-    window.open(waLink(msg), '_blank'); // ניסיון פתיחה אוטומטי (עלולה להיחסם — הכפתור הירוק זמין)
+    const msg = buildOverQuotaWhatsApp(payload, vols);
+    autoOpenWhatsApp(msg, preOpened);
   } else {
+    // לא התגלתה חריגה בפועל (או שבוטלה בינתיים) — סוגרים חלון שפתחנו, בלי ווטסאפ.
+    if (preOpened && !preOpened.closed) { try { preOpened.close(); } catch (_) { /* ignore */ } }
+    hideWhatsAppRedirectNotice();
     toast(wasEditing ? 'ההיעדרות עודכנה בהצלחה' : 'ההיעדרות נשמרה בהצלחה', 'success');
   }
 }
@@ -1318,6 +1554,7 @@ function renderMyAbsences() {
           </div>
           <div class="text-xs text-slate-500 mt-0.5" dir="ltr">${minToHHMM(toMin(a.start_time))} – ${minToHHMM(toMin(a.end_time))}</div>
           ${a.reason ? `<div class="mt-1"><span class="chip bg-indigo-50 border-indigo-200 text-indigo-700">📌 ${esc(a.reason)}</span></div>` : ''}
+          <div class="text-[11px] text-slate-400 font-semibold mt-0.5">🕒 ${a.created_at ? `נרשם ${esc(fmtRegisteredShort(a.created_at))}` : 'נרשם לפני עדכון זה'}</div>
           ${tags}
         </div>
         <div class="flex gap-1.5 shrink-0">
@@ -1385,6 +1622,46 @@ function openWhatsAppModal(msg) {
   $('#wa-message-preview').textContent = msg;
   $('#wa-send-btn').href = waLink(msg);
   openModal('#modal-whatsapp');
+}
+
+/* ============================================================
+   עדכון 2: כרטיס פרטי היעדרות (מנהל)
+   ============================================================ */
+let detailAbsenceId = null;
+
+function allAbsencesFlat() {
+  return [...state.dayAbsences.values()].flat();
+}
+
+function findAbsenceById(id) {
+  return allAbsencesFlat().find((x) => x.id === id) ||
+    state.futureAbsences.find((x) => x.id === id) ||
+    null;
+}
+
+function openAbsenceDetails(id) {
+  const a = findAbsenceById(id);
+  if (!a) return;
+  detailAbsenceId = id;
+  const updated = a.updated_at ? fmtRegisteredAt(a.updated_at).replace('נרשם', 'עודכן') : '';
+  $('#detail-body').innerHTML = `
+    <div class="font-extrabold text-base">${esc(nameOf(a))}</div>
+    <div class="text-slate-600 font-semibold">
+      ${esc(fmtHeDate(a.absence_date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))}
+    </div>
+    <div class="text-slate-700 font-bold" dir="ltr">${minToHHMM(toMin(a.start_time))} – ${minToHHMM(toMin(a.end_time))}</div>
+    <div>${a.reason ? `<span class="chip bg-indigo-50 border-indigo-200 text-indigo-700">📌 ${esc(a.reason)}</span>` : '<span class="text-slate-400">ללא סיבה</span>'}</div>
+    <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1.5 mt-2">
+      <div class="font-semibold text-slate-700">🕒 ${a.created_at ? esc(fmtRegisteredAt(a.created_at)) : 'לא ידוע (נרשם לפני עדכון זה)'}</div>
+      <div class="text-xs text-slate-500 font-semibold">נרשם על ידי: ${esc(createdByLabel(a.created_by))}</div>
+      ${updated ? `<div class="text-xs text-slate-500 font-semibold">${esc(updated)}</div>` : ''}
+    </div>`;
+  openModal('#modal-detail');
+}
+
+function closeAbsenceDetails() {
+  detailAbsenceId = null;
+  closeModal('#modal-detail');
 }
 
 /* ============================================================
@@ -1614,20 +1891,60 @@ function bindEvents() {
   $('#btn-today').addEventListener('click', () => selectDate(todayStr()));
   $('#timeline-date').addEventListener('change', (e) => selectDate(e.target.value));
 
-  /* --- רשימת היעדרויות (מנהל) --- */
+  /* --- רשימת היעדרויות (מנהל) ---
+     לחיצה על כפתורי ערוך/מחק לא תפתח את כרטיס הפרטים (stopPropagation),
+     ולחיצה בכל מקום אחר בשורה תפתח אותו. */
   $('#day-list').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-act]');
-    if (!btn) return;
-    if (btn.dataset.act === 'edit-absence') startEdit(btn.dataset.id);
-    if (btn.dataset.act === 'del-absence') onDeleteAbsence(btn.dataset.id);
+    if (btn) {
+      e.stopPropagation();
+      if (btn.dataset.act === 'edit-absence') startEdit(btn.dataset.id);
+      if (btn.dataset.act === 'del-absence') onDeleteAbsence(btn.dataset.id);
+      return;
+    }
+    const row = e.target.closest('[data-absence-id]');
+    if (row) openAbsenceDetails(row.dataset.absenceId);
+  });
+  $('#day-list').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest('button[data-act]')) return;
+    const row = e.target.closest('[data-absence-id]');
+    if (row) { e.preventDefault(); openAbsenceDetails(row.dataset.absenceId); }
   });
 
-  /* --- מוקד חריגות: קפיצה לתאריך --- */
+  /* --- ציר זמן: לחיצה על שם פותחת פרטים --- */
+  $('#timeline-slots').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-detail-id]');
+    if (chip) openAbsenceDetails(chip.dataset.detailId);
+  });
+
+  /* --- מוקד חריגות: שם → פרטים, כפתור → קפיצה לציר הזמן --- */
   $('#violations-hub').addEventListener('click', async (e) => {
+    const detail = e.target.closest('[data-detail-id]');
+    if (detail) {
+      openAbsenceDetails(detail.dataset.detailId);
+      return;
+    }
     const btn = e.target.closest('button[data-jump-date]');
     if (!btn) return;
     await selectDate(btn.dataset.jumpDate);
     $('#timeline-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  /* --- מודאל פרטי היעדרות --- */
+  $('#detail-close').addEventListener('click', closeAbsenceDetails);
+  $('#modal-detail').addEventListener('pointerdown', (e) => {
+    if (e.target === e.currentTarget) closeAbsenceDetails();
+  });
+  $('#detail-edit').addEventListener('click', () => {
+    const id = detailAbsenceId;
+    closeAbsenceDetails();
+    if (id) startEdit(id);
+  });
+  $('#detail-delete').addEventListener('click', () => {
+    const id = detailAbsenceId;
+    closeAbsenceDetails();
+    if (id) onDeleteAbsence(id);
   });
 
   /* --- מודאל ניהול תלמידים --- */
@@ -1679,6 +1996,7 @@ function bindEvents() {
       closeModal('#modal-manage');
       closeModal('#modal-confirm');
       closeModal('#modal-whatsapp');
+      closeAbsenceDetails();
     }
   });
 }

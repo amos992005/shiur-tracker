@@ -80,4 +80,11 @@ jobs:
           test "$code" = "200"
           grep -q '"name"' /tmp/students.json
           echo "ANON SELECT OK"
+          code=$(curl -sS -o /tmp/absences.json -w '%{http_code}' \
+            "$SUPA_URL/rest/v1/shiur_absences?select=id,created_at,updated_at,created_by&limit=1&apikey=$ANON_KEY")
+          echo "absences meta HTTP $code"
+          head -c 400 /tmp/absences.json; echo
+          test "$code" = "200"
+          grep -q 'created_at' /tmp/absences.json
+          echo "ANON METADATA COLUMNS OK"
 
