@@ -7,7 +7,14 @@
 'use strict';
 
 /* ---------- מסד נתונים ---------- */
-const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// אם ספריית ה-Supabase לא נטענה (CDN נחסם/נפל) — לא קורסים:
+// שאר האפליקציה ממשיכה לעבוד ומסך הזיהוי נשאר גלוי עם הודעת שגיאה.
+let db = null;
+try {
+  db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+} catch (e) {
+  console.error('Supabase client init failed:', e);
+}
 
 /* ---------- קבועים ---------- */
 const MAX_MISSING = 5;                 // חוק ברזל: עד 5 חסרים בכל רגע
@@ -123,8 +130,65 @@ function sortHe(arr, key) {
 
 /* ---------- קריפטוגרפיה (אימות מנהל) ---------- */
 async function sha256Hex(s) {
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  if (window.crypto && crypto.subtle && typeof TextEncoder !== 'undefined') {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return sha256HexFallback(s);
+}
+
+/* מימוש SHA-256 עצמאי לגיבוי (דפדפנים/הקשרים ללא Web Crypto) */
+function sha256HexFallback(s) {
+  function rr(x, n) { return (x >>> n) | (x << (32 - n)); }
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const bytes = unescape(encodeURIComponent(s));
+  const bitLen = bytes.length * 8;
+  const data = [];
+  for (let i = 0; i < bytes.length; i++) data.push(bytes.charCodeAt(i));
+  data.push(0x80);
+  while (data.length % 64 !== 56) data.push(0);
+  const hi = Math.floor(bitLen / 0x100000000);
+  const lo = bitLen >>> 0;
+  data.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255);
+  data.push((lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
+  let H0 = 0x6a09e667, H1 = 0xbb67ae85, H2 = 0x3c6ef372, H3 = 0xa54ff53a;
+  let H4 = 0x510e527f, H5 = 0x9b05688c, H6 = 0x1f83d9ab, H7 = 0x5be0cd19;
+  for (let off = 0; off < data.length; off += 64) {
+    const w = new Array(64);
+    for (let i = 0; i < 16; i++) {
+      w[i] = (data[off + i * 4] << 24) | (data[off + i * 4 + 1] << 16) |
+        (data[off + i * 4 + 2] << 8) | data[off + i * 4 + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rr(w[i - 15], 7) ^ rr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rr(w[i - 2], 17) ^ rr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = H0, b = H1, c = H2, d = H3, e = H4, f = H5, g = H6, h = H7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rr(e, 6) ^ rr(e, 11) ^ rr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[i] + w[i]) | 0;
+      const S0 = rr(a, 2) ^ rr(a, 13) ^ rr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0;
+      d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H0 = (H0 + a) | 0; H1 = (H1 + b) | 0; H2 = (H2 + c) | 0; H3 = (H3 + d) | 0;
+    H4 = (H4 + e) | 0; H5 = (H5 + f) | 0; H6 = (H6 + g) | 0; H7 = (H7 + h) | 0;
+  }
+  return [H0, H1, H2, H3, H4, H5, H6, H7]
+    .map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
 }
 
 /* ---------- ווטסאפ ---------- */
@@ -262,7 +326,12 @@ function saveSession() { localStorage.setItem(SESSION_KEY, JSON.stringify(state.
 function loadSession() {
   try {
     const s = JSON.parse(localStorage.getItem(SESSION_KEY));
-    if (s && typeof s === 'object' && 'isAdmin' in s && 'name' in s) return s;
+    if (s && typeof s === 'object' &&
+        typeof s.name === 'string' && s.name.trim() &&
+        typeof s.isAdmin === 'boolean' &&
+        (s.isAdmin || typeof s.studentId === 'string')) {
+      return s;
+    }
   } catch (_) { /* ignore */ }
   return null;
 }
@@ -286,22 +355,44 @@ function logout() {
   refreshData();
 }
 
+function setHidden(sel, hidden) {
+  const el = $(sel);
+  if (el) el.classList.toggle('hidden', hidden);
+}
+
+/* לעולם לא להשאיר מסך לבן: אם משום סיבה לא נשאר אף מסך גלוי —
+   מציגים את מסך הזיהוי. */
+function ensureVisibleScreen() {
+  const ids = ['screen-login', 'screen-student', 'screen-admin'];
+  const anyVisible = ids.some((id) => {
+    const el = document.getElementById(id);
+    return el && !el.classList.contains('hidden');
+  });
+  if (anyVisible) return;
+  const login = document.getElementById('screen-login');
+  if (login) login.classList.remove('hidden');
+}
+
 function applySession() {
   const s = state.session;
-  $('#screen-login').classList.toggle('hidden', !!s);
-  $('#screen-student').classList.toggle('hidden', !(s && !s.isAdmin));
-  $('#screen-admin').classList.toggle('hidden', !(s && s.isAdmin));
-  $('#btn-manage').classList.toggle('hidden', !(s && s.isAdmin));
-  $('#btn-logout').classList.toggle('hidden', !s);
-  $('#user-chip').classList.toggle('hidden', !s);
+  setHidden('#screen-login', !!s);
+  setHidden('#screen-student', !(s && !s.isAdmin));
+  setHidden('#screen-admin', !(s && s.isAdmin));
+  setHidden('#btn-manage', !(s && s.isAdmin));
+  setHidden('#btn-logout', !s);
+  setHidden('#user-chip', !s);
   if (s) {
-    $('#user-chip-name').textContent = s.name;
-    $('#user-chip-role').textContent = s.isAdmin ? 'מנהל' : 'תלמיד';
+    const nameEl = $('#user-chip-name');
+    const roleEl = $('#user-chip-role');
+    if (nameEl) nameEl.textContent = s.name;
+    if (roleEl) roleEl.textContent = s.isAdmin ? 'מנהל' : 'תלמיד';
   }
   if (s && !s.isAdmin) {
-    $('#student-greet-name').textContent = s.name;
+    const greet = $('#student-greet-name');
+    if (greet) greet.textContent = s.name;
     resetStudentForm();
   }
+  ensureVisibleScreen();
 }
 
 /* מסך התחברות */
@@ -338,7 +429,8 @@ function onLoginPick(name, id) {
 async function onAdminLoginSubmit(e) {
   e.preventDefault();
   const pw = $('#admin-password-input').value;
-  const h = await sha256Hex(ADMIN_PW_SALT + pw);
+  let h = '';
+  try { h = await sha256Hex(ADMIN_PW_SALT + pw); } catch (err) { console.error('hash failed', err); }
   if (h === ADMIN_PW_HASH) {
     const amos = state.students.find((s) => s.name === ADMIN_NAME);
     setSession({ studentId: amos ? amos.id : null, name: ADMIN_NAME, isAdmin: true });
@@ -359,8 +451,14 @@ function onAdminLoginCancel() {
 function restoreSession() {
   // תמיד מבטיח לפחות מסך גלוי אחד — לעולם לא מסך לבן
   applySession();
-  const s = loadSession();
-  if (!s) return;
+  let s = null;
+  try { s = loadSession(); } catch (_) { s = null; }
+  if (!s) {
+    // סשן פגום/במבנה ישן — מנקה כדי שלא יישאר תקוע לדורות
+    try { if (localStorage.getItem(SESSION_KEY)) clearSession(); } catch (_) { /* ignore */ }
+    ensureVisibleScreen();
+    return;
+  }
   if (s.isAdmin) {
     state.session = s;
     applySession();
@@ -434,6 +532,11 @@ async function getIntervals(dateStr) {
 }
 
 async function refreshData() {
+  if (!db) {
+    state.loadError = true;
+    renderByRole();
+    return;
+  }
   try {
     if (!state.session) {
       await fetchStudents();
@@ -1583,19 +1686,32 @@ function bindEvents() {
 /* ============================================================
    אתחול
    ============================================================ */
+/* כל שלב באתחול נעטף בנפרד: כשל בשלב אחד (למשל שגיאת JS/DOM/רשת)
+   לעולם לא ישאיר את המסך ריק — תמיד נשאר מסך גלוי אחד. */
+function safeStep(label, fn) {
+  try { fn(); } catch (e) { console.error('init step failed [' + label + ']:', e); }
+}
+
 async function init() {
   // ראשית מכול: להבטיח מסך גלוי (מסך הזיהוי) — גם אם כל דבר אחר נכשל
-  applySession();
-  buildTimeOptions();
-  resetForm();
-  resetStudentForm();
-  $('#timeline-date').value = state.selectedDate;
-  bindEvents();
-  renderClock();
-  setInterval(renderClock, 1000);
-  await refreshData();     // טעינת רשימת התלמידים למסך הזיהוי
-  restoreSession();        // סשן שמור? מעבר למסך המתאים (אחרת — הזיהוי נשאר גלוי)
-  initRealtime();
+  safeStep('applySession', applySession);
+  safeStep('buildTimeOptions', buildTimeOptions);
+  safeStep('resetForm', resetForm);
+  safeStep('resetStudentForm', resetStudentForm);
+  safeStep('timeline-date', () => { $('#timeline-date').value = state.selectedDate; });
+  safeStep('bindEvents', bindEvents);
+  safeStep('renderClock', renderClock);
+  setInterval(() => safeStep('renderClock', renderClock), 1000);
+  try {
+    await refreshData();   // טעינת רשימת התלמידים למסך הזיהוי
+  } catch (e) {
+    console.error('refreshData during init failed:', e);
+  }
+  safeStep('restoreSession', restoreSession); // סשן שמור? מעבר למסך המתאים
+  safeStep('initRealtime', initRealtime);
+  ensureVisibleScreen();
 }
 
 document.addEventListener('DOMContentLoaded', init);
+window.addEventListener('error', ensureVisibleScreen);
+window.addEventListener('unhandledrejection', ensureVisibleScreen);

@@ -48,7 +48,7 @@
       .card { @apply bg-white rounded-2xl border border-slate-200 shadow-sm; }
     }
   </style>
-  <link rel="stylesheet" href="styles.css?v=20261201" />
+  <link rel="stylesheet" href="styles.css?v=2.1" />
 
   <!-- Hebrew font -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -338,7 +338,31 @@
   <!-- התראות צפות -->
   <div id="toasts" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] space-y-2 w-[min(92vw,420px)]"></div>
 
-  <script src="config.js?v=20261201"></script>
-  <script src="app.js?v=20261201"></script>
+  <!-- רשת ביטחון למקרה ש-app.js לא נטען / נכשל / קובץ ישן מהמטמון:
+       אם משום סיבה לא נשאר אף מסך גלוי — מציגים מיד את מסך הזיהוי.
+       עצמאי לחלוטין (ללא תלות ב-config/app/ספריות חיצוניות). -->
+  <script id="safety-net">
+    (function () {
+      function ensureScreen() {
+        try {
+          var ids = ['screen-login', 'screen-student', 'screen-admin'];
+          var anyVisible = ids.some(function (id) {
+            var el = document.getElementById(id);
+            return el && !el.classList.contains('hidden');
+          });
+          if (anyVisible) return;
+          var login = document.getElementById('screen-login');
+          if (login) login.classList.remove('hidden');
+        } catch (e) { /* ignore */ }
+      }
+      window.addEventListener('error', ensureScreen);
+      window.addEventListener('unhandledrejection', ensureScreen);
+      document.addEventListener('DOMContentLoaded', function () { setTimeout(ensureScreen, 0); });
+      window.addEventListener('load', function () { setTimeout(ensureScreen, 1500); });
+      setTimeout(ensureScreen, 2500);
+    })();
+  </script>
+  <script src="config.js?v=2.1"></script>
+  <script src="app.js?v=2.1"></script>
 </body>
 </html>
