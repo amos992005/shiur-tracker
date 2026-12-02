@@ -104,11 +104,13 @@ jobs:
           code=$(curl -sS -o /tmp/quota_rpc.json -w '%{http_code}' \
             "$SUPA_URL/rest/v1/rpc/shiur_quota_intervals?apikey=$ANON_KEY" \
             -H 'Content-Type: application/json' \
-            -d '{"p_start":"2026-12-01","p_end":"2026-12-31"}')
+            -d '{"p_date":"2026-12-02","p_start":"08:30","p_end":"18:00"}')
           echo "rpc shiur_quota_intervals HTTP $code"
+          head -c 300 /tmp/quota_rpc.json; echo
           test "$code" = "200"
           ! grep -q 'student_id' /tmp/quota_rpc.json
           ! grep -q 'reason' /tmp/quota_rpc.json
+          ! grep -q 'created_by' /tmp/quota_rpc.json
           echo "COUNTS-ONLY QUOTA RPC OK"
           # פונקציות פנימיות חסומות ל-anon
           for fn in shiur_assert_admin shiur_admin_list_absences shiur_set_admin_password; do
