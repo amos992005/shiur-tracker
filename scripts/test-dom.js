@@ -22,7 +22,7 @@ const STUDENTS = [
   { id: 'u-1', name: 'אביעד פלקסין', is_admin: false },
   { id: 'u-2', name: 'דניאל שווימר', is_admin: false },
 ];
-const ADMIN_TEST_PASSWORD = 'test-admin-pw-123';
+const ADMIN_TEST_PASSWORD = ' test-admin-pw-123! ';
 const ADMIN_TEST_TOKEN = 'test-token';
 
 let failures = 0;
@@ -51,6 +51,7 @@ function makeStubSupabase({ students, failStudents = false, dbState }) {
   st.updates = st.updates || [];
   st.deletes = st.deletes || [];
   st.createParams = st.createParams || [];
+  st.rpcCalls = st.rpcCalls || [];
 
   const ok = (data) => Promise.resolve({ data, error: null });
   const fail = (message) => Promise.resolve({ data: null, error: { message } });
@@ -58,6 +59,7 @@ function makeStubSupabase({ students, failStudents = false, dbState }) {
   const byId = (id) => st.rows.shiur_absences.find((a) => a.id === id);
 
   async function rpc(name, p = {}) {
+    st.rpcCalls.push({ name, params: { ...p } });
     if (failStudents && (name === 'shiur_list_students')) {
       return { data: null, error: { message: 'network down (simulated)' } };
     }
@@ -181,6 +183,7 @@ function makeStubSupabase({ students, failStudents = false, dbState }) {
         return ok(null);
       }
       case 'shiur_student_delete_absence': {
+        if (st.failStudentDelete) return fail('מחיקה נדחתה בבדיקת שגיאה');
         const a = byId(p.p_id);
         if (!a || a.student_id !== p.p_student_id) return fail('ההיעדרות לא נמצאה או שאינה שלך');
         st.deletes.push(p.p_id);
@@ -253,6 +256,13 @@ async function main() {
     raw.getElementById('screen-student').classList.contains('hidden'));
   check('static: admin screen hidden by default',
     raw.getElementById('screen-admin').classList.contains('hidden'));
+  const passwordInput = raw.getElementById('admin-password-input');
+  check('static: admin password keyboard supports text and secure autofill',
+    passwordInput.type === 'password' && passwordInput.getAttribute('inputmode') === 'text' &&
+    passwordInput.autocomplete === 'current-password' && passwordInput.getAttribute('autocapitalize') === 'off' &&
+    passwordInput.getAttribute('autocorrect') === 'off' && passwordInput.getAttribute('spellcheck') === 'false' &&
+    passwordInput.dir === 'ltr' && !passwordInput.hasAttribute('maxlength') &&
+    !passwordInput.hasAttribute('pattern'));
   const vs = ['styles.css?v=', 'config.js?v=', 'app.js?v='].map((p) =>
     (html.match(new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '([0-9A-Za-z_.-]+)')) || [])[1]);
   check('static: cache-busting version on styles.css', !!vs[0]);
@@ -295,7 +305,8 @@ async function main() {
 
   /* ---------- תרחיש 3: מנהל — סיסמה שגויה ואז נכונה ---------- */
   {
-    const { dom, w, doc, errors } = await boot();
+    const dbState = { rows: { shiur_students: STUDENTS, shiur_absences: [] }, rpcCalls: [] };
+    const { dom, w, doc, errors } = await boot({ dbState });
     doc.querySelector('.login-option[data-name="עמוס עובדיה"]')
       .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 60));
@@ -318,6 +329,8 @@ async function main() {
     const vis = visibleScreens(doc);
     check('S3: correct password → exactly one screen', vis.length === 1, vis.join(','));
     check('S3: admin screen visible', vis[0] === 'screen-admin');
+    check('S3: password reaches RPC unchanged (including spaces and punctuation)',
+      dbState.rpcCalls.some((c) => c.name === 'shiur_admin_login' && c.params.p_password === ADMIN_TEST_PASSWORD));
     check('S3: violations hub rendered (green state)',
       doc.getElementById('violations-hub').textContent.includes('אין חריגות'));
     check('S3: timeline rendered with 19 slots',
@@ -722,6 +735,61 @@ async function main() {
     check('S17: lock message shown', err.includes('נסה מאוחר יותר'), err);
     check('S17: still on login screen', visibleScreens(doc).join(',') === 'screen-login');
     check('S17: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+  /* ---------- S18: תלמיד מוחק היעדרות שלו דרך RPC תלמיד ---------- */
+  {
+    const absence = {
+      id: 'own-absence', student_id: 'u-1', absence_date: '2026-12-02',
+      start_time: '09:00:00', end_time: '10:00:00', reason: null,
+      created_at: '2026-12-01T10:00:00.000Z', updated_at: null, created_by: 'student',
+    };
+    const dbState = {
+      rows: { shiur_students: STUDENTS, shiur_absences: [absence] },
+      intervals: [], inserts: [], updates: [], deletes: [], createdSeq: 0,
+    };
+    const { dom, w, doc, errors } = await boot({
+      dbState, session: { studentId: 'u-1', name: 'אביעד פלקסין', isAdmin: false },
+    });
+    doc.querySelector('#my-absences-list [data-act="del-my"]')
+      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    doc.getElementById('confirm-ok').click();
+    await new Promise((r) => setTimeout(r, 150));
+    const call = dbState.rpcCalls.find((c) => c.name === 'shiur_student_delete_absence');
+    check('S18: student deletion succeeds', dbState.rows.shiur_absences.length === 0);
+    check('S18: uses student RPC with own id and no admin token',
+      !!call && call.params.p_student_id === 'u-1' && call.params.p_id === 'own-absence' &&
+      !Object.prototype.hasOwnProperty.call(call.params, 'p_token') &&
+      !dbState.rpcCalls.some((c) => c.name === 'shiur_admin_delete_absence'));
+    check('S18: no console exceptions', errors.length === 0, errors.join(' | '));
+    dom.window.close();
+  }
+
+  /* ---------- S19: שגיאת מחיקה לתלמיד אינה מוצגת כשגיאת מנהל ---------- */
+  {
+    const dbState = {
+      rows: { shiur_students: STUDENTS, shiur_absences: [{
+        id: 'own-fail', student_id: 'u-1', absence_date: '2026-12-02',
+        start_time: '09:00:00', end_time: '10:00:00', created_by: 'student',
+      }] },
+      intervals: [], inserts: [], updates: [], deletes: [], createdSeq: 0,
+      failStudentDelete: true,
+    };
+    const { dom, w, doc, errors } = await boot({
+      dbState, session: { studentId: 'u-1', name: 'אביעד פלקסין', isAdmin: false },
+    });
+    doc.querySelector('#my-absences-list [data-act="del-my"]')
+      .dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    doc.getElementById('confirm-ok').click();
+    await new Promise((r) => setTimeout(r, 80));
+    check('S19: student RPC error does not show admin-expired message',
+      !doc.body.textContent.includes('פג תוקף ההתחברות למנהל'));
+    check('S19: student session remains intact',
+      JSON.parse(w.localStorage.getItem(SESSION_KEY)).studentId === 'u-1');
+    check('S19: helpful student-specific failure is displayed',
+      doc.body.textContent.includes('מחיקת ההיעדרות נכשלה'));
+    check('S19: no console exceptions', errors.length === 0, errors.join(' | '));
     dom.window.close();
   }
 

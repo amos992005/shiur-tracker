@@ -53,7 +53,9 @@ async function rpc(name, params) {
   if (error) {
     const msg = (error && (error.message || error.details || error.hint)) || 'שגיאת שרת';
     const e = new Error(msg);
-    e.isPermission = /טוקן מנהל לא תקף|permission denied|JWT|not authorized/i.test(msg);
+    // Only the server's explicit admin-token rejection qualifies. Generic permission,
+    // network, or PostgREST errors must never invalidate a student session.
+    e.isAdminTokenError = /^(?:טוקן מנהל לא תקף|invalid admin token|admin token (?:invalid|expired))$/i.test(msg.trim());
     throw e;
   }
   return data;
@@ -71,8 +73,7 @@ function setAdminToken(t) {
 
 /* טוקן לא תקף/פג תוקף — מנקים סשן ומחזירים למסך הזיהוי */
 function handleAdminAuthError(e) {
-  const msg = String((e && e.message) || '');
-  if (e && (e.isPermission || /טוקן מנהל לא תקף/.test(msg))) {
+  if (state.session && state.session.isAdmin && e && e.isAdminTokenError) {
     setAdminToken(null);
     state.session = null;
     clearSession();
@@ -1550,11 +1551,13 @@ function onDeleteMyAbsence(id) {
     okText: 'מחק',
     onOk: async () => {
       try {
-        await rpc('shiur_admin_delete_absence', { p_token: adminToken(), p_id: id });
+        await rpc('shiur_student_delete_absence', {
+          p_student_id: state.session.studentId, p_id: id,
+        });
         toast('ההיעדרות נמחקה', 'success');
         await refreshData();
       } catch (e) {
-        if (!handleAdminAuthError(e)) toast('המחיקה נכשלה: ' + e.message, 'error');
+        toast('מחיקת ההיעדרות נכשלה: ' + e.message, 'error');
       }
     },
   });
